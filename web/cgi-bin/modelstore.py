@@ -142,9 +142,12 @@ def lock_status(mdir, client_id, now=None):
             "remaining": int(exp - now)}
 
 
-def acquire_lock(mdir, client_id, owner, now=None):
+def acquire_lock(mdir, client_id, owner, now=None, force=False):
     now = time.time() if now is None else now
     p = _paths(mdir)["lock"]
+    if force:
+        _write_lock(p, client_id, owner, now)
+        return True, {}
     st = lock_status(mdir, client_id, now)
     if st["mine"]:
         _write_lock(p, client_id, owner, now)
@@ -177,10 +180,12 @@ def acquire_lock(mdir, client_id, owner, now=None):
 
 
 def _write_lock(path, client_id, owner, now):
-    with open(path, "w", encoding="utf-8") as f:
+    tmp = path + ".tmp.%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as f:
         f.write(json.dumps({"owner": owner or "anon",
                             "client_id": client_id,
                             "expires": now + LOCK_TTL}))
+    os.replace(tmp, path)
 
 
 def release_lock(mdir, client_id):

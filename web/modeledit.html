@@ -10,6 +10,8 @@
 #meTable table { border-collapse:collapse; font-size:12px; }
 #meTable th { position:sticky; top:0; background:#2c3340; padding:4px 6px;
   border:1px solid #333; white-space:nowrap; z-index:1; }
+#meTable th .th-sub { font-size:10px; font-weight:normal; color:#9ab; margin-top:1px; }
+#meTable td.sim-desc { padding:4px 8px; color:#9ab; font-size:11px; white-space:nowrap; }
 #meTable td { border:1px solid #2c3340; padding:0; }
 #meTable td input, #meTable td select { border:0; background:transparent;
   color:#e8e8e8; padding:4px; width:100%; font-size:12px; }
@@ -25,8 +27,10 @@
 </head>
 <body>
 <header id="toolbar">
-  <a href="index.html" style="color:#8fd">← ビューアー</a>
+  <a id="meBack" href="index.html" style="color:#8fd">← ビューアー</a>
+  <a id="meToLayout" href="index.html?edit=1" style="color:#8fd">レイアウト編集へ →</a>
   <label>モデル <select id="meModel"></select></label>
+  <button id="meTakeLock" class="btn-warn" hidden>ロックを引き継いで編集</button>
   <button id="meClone">複製…</button>
   <button id="meSave">保存*</button>
   <button id="meDiscard">破棄</button>
@@ -41,6 +45,6 @@
 <div id="meTable"></div>
 <div class="edbar"><b>検証結果</b> <span id="meVStatus"></span></div>
 <div id="meErrs" class="edbar" style="display:block;max-height:150px;overflow-y:auto"></div>
-<script src="modeledit.js?v=20261108a"></script>
+<script src="modeledit.js?v=20261113d"></script>
 </body>
 </html>

@@ -6,13 +6,21 @@ const R = { data: null, run: "", t: 0, max: 0, duration: 0, mode: "cum",
   timer: null, shown: [], chartMetric: "wip", chartScope: "total",
   chartIds: ["total"], chartMode: "bucket", chartStep: 60,
   chartData: null, chartSeries: [], chartVisible: {}, chartHover: -1,
-  chartApi: false };
+  chartApi: false, runs: [], cmpRun: "", cmpData: null };
 
-async function api(action, params) {
+async function api(action, params, post) {
   const u = new URL(API, location.href);
   u.searchParams.set("action", action);
-  Object.entries(params || {}).forEach(([k,v]) => u.searchParams.set(k, v));
-  const r = await fetch(u);
+  const opt = {};
+  if (post) {
+    opt.method = "POST";
+    opt.headers = { "X-Requested-With": "fabsim",
+                    "Content-Type": "application/json" };
+    opt.body = JSON.stringify(params || {});
+  } else {
+    Object.entries(params || {}).forEach(([k,v]) => u.searchParams.set(k, v));
+  }
+  const r = await fetch(u, opt);
   return r.json();
 }
 function timeLabel(v) {
@@ -47,6 +55,10 @@ function syncTime() {
   $("day").value = String(Math.floor(m / 1440));
   $("hour").value = String(Math.floor(m % 1440 / 60));
   $("minute").value = String(m % 60);
+  if ($("viewer"))
+    $("viewer").href = R.run
+      ? `index.html?run=${encodeURIComponent(R.run)}&t=${m}`
+      : "index.html";
 }
 function chooseTime(t) {
   R.t = Math.max(0, Math.min(R.max, +t || 0));
@@ -57,27 +69,77 @@ function scheduleFetch() {
   clearTimeout(R.timer);
   R.timer = setTimeout(fetchResults, 220);
 }
+function formatRunLabel(x) {
+  const m1 = String(x.started_at || "").match(/^\d{4}-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+  const m2 = String(x.run_id || "").match(/^\d{4}(\d{2})(\d{2})-(\d{2})(\d{2})/);
+  const m = m1 || m2;
+  const dt = m ? `${m[1]}/${m[2]} ${m[3]}:${m[4]}` : "";
+  const shortId = String(x.run_id || "").split("-").pop();
+  const parts = [];
+  if (x.label) parts.push(`[${x.label}]`);
+  if (dt) parts.push(dt);
+  if (x.model) parts.push(x.model + (x.rule ? "/" + x.rule : ""));
+  return `${parts.join("  ")} (${x.status || "?"}) #${shortId}`;
+}
+function renderCmpSelect() {
+  const cs = $("cmpRun");
+  if (!cs) return;
+  const cur = R.cmpRun;
+  cs.innerHTML = `<option value="">なし</option>` +
+    R.runs.filter(x => x.run_id !== R.run).map(x =>
+      `<option value="${esc(x.run_id)}">${esc(formatRunLabel(x))}</option>`).join("");
+  R.cmpRun = R.runs.some(x => x.run_id === cur && x.run_id !== R.run) ? cur : "";
+  cs.value = R.cmpRun;
+}
 async function loadRuns(preferred) {
   const r = await api("runs");
+  R.runs = r.runs || [];
   const sel = $("run");
   const old = preferred || sel.value;
-  sel.innerHTML = (r.runs || []).map(x =>
-    `<option value="${x.run_id}">${x.run_id} (${x.status || "?"})` +
-    `${x.model ? " / " + x.model : ""}</option>`).join("");
-  if (!(r.runs || []).length) {
+  sel.innerHTML = R.runs.map(x =>
+    `<option value="${esc(x.run_id)}">${esc(formatRunLabel(x))}</option>`).join("");
+  if (!R.runs.length) {
     sel.innerHTML = "<option value=''>run がありません</option>";
-    R.run = "";
+    R.run = ""; R.cmpRun = ""; R.cmpData = null;
+    renderCmpSelect();
     $("status").textContent = "run がありません";
+    $("summary").innerHTML = "";
+    $("table").querySelector("tbody").innerHTML = "";
     return;
   }
-  R.run = (r.runs || []).some(x => x.run_id === old) ? old : r.runs[0].run_id;
+  R.run = R.runs.some(x => x.run_id === old) ? old : R.runs[0].run_id;
   sel.value = R.run;
-  const requestedTime = new URLSearchParams(location.search).get("t");
+  const qs = new URLSearchParams(location.search);
+  if (!R.cmpRun && qs.get("cmp")) R.cmpRun = qs.get("cmp");
+  renderCmpSelect();
+  const requestedTime = qs.get("t");
   if (requestedTime != null && Number.isFinite(+requestedTime))
     R.t = +requestedTime;
-  $("viewer").href = `index.html?run=${encodeURIComponent(R.run)}`;
+  syncTime();
   await refreshRun();
 }
+$("runLabel").onclick = async () => {
+  if (!R.run) return;
+  const info = R.runs.find(x => x.run_id === R.run) || {};
+  const next = prompt("run のメモを入力してください(空欄で消去):", info.label || "");
+  if (next === null) return;
+  const r = await api("run_label", { run: R.run, label: next }, true);
+  if (!r.ok) { alert("メモ保存失敗: " + r.error); return; }
+  await loadRuns(R.run);
+};
+$("runDel").onclick = async () => {
+  if (!R.run) return;
+  const info = R.runs.find(x => x.run_id === R.run) || {};
+  if (info.status === "running" || info.status === "queued") {
+    alert("実行中の run はキャンセルしてから削除してください。");
+    return;
+  }
+  if (!confirm(`run「${formatRunLabel(info)}」を削除しますか？\n(元に戻せません)`)) return;
+  const r = await api("run_delete", { run: R.run }, true);
+  if (!r.ok) { alert("削除失敗: " + r.error); return; }
+  R.run = "";
+  await loadRuns("");
+};
 async function refreshRun() {
   if (!R.run) return;
   const st = await api("status", { run: R.run });
@@ -91,7 +153,6 @@ async function refreshRun() {
     R.t = max;
   syncTime();
   await fetchResults();
-  await fetchSeries();
   await fetchSeries();
 }
 async function fetchResults() {
@@ -107,42 +168,75 @@ async function fetchResults() {
     }
     params.window = R.window;
   }
-  const r = await api("results", params);
+  const [r, cr] = await Promise.all([
+    api("results", params),
+    R.cmpRun ? api("results", { ...params, run: R.cmpRun }) : Promise.resolve(null),
+  ]);
   if (!r.ok) {
     $("status").textContent = `取得失敗: ${r.error}`;
     $("summary").innerHTML = "";
     return;
   }
   R.data = r;
+  R.cmpData = cr && cr.ok ? cr : null;
   R.max = r.status === "running" || r.status === "queued"
     ? +r.progress_time : +r.duration;
   $("status").textContent =
-    `${r.status} / 時点 ${timeLabel(r.t)} / 集計 ${timeLabel(r.p_start)}〜${timeLabel(r.t)}`;
+    `${r.status} / 時点 ${timeLabel(r.t)} / 集計 ${timeLabel(r.p_start)}〜${timeLabel(r.t)}` +
+    (R.cmpData ? ` / 比較 #${R.cmpRun.split("-").pop()}(時点 ${timeLabel(R.cmpData.t)})` : "");
   render();
 }
-function card(label, value, sub) {
+const HIGHER_BETTER = new Set([
+  "completed_lots", "completed_lots_period", "completed_steps",
+  "wafer_count", "on_time_rate",
+]);
+const LOWER_BETTER = new Set([
+  "avg_cycle_time", "dispatch_wait_avg", "dispatch_wait_max",
+  "reserved_start_wait_avg", "state_DOWN", "wip_wait",
+]);
+function diffBadge(key, v, cv) {
+  if (!R.cmpData || v == null || cv == null ||
+      typeof v === "string" || typeof cv === "string" ||
+      !Number.isFinite(+v) || !Number.isFinite(+cv)) return "";
+  const d = +v - +cv;
+  if (Math.abs(d) < 1e-9) return `<span class="diff">±0</span>`;
+  const sign = d > 0 ? "+" : "";
+  const isRate = key === "utilization" || key === "utilization_gross" ||
+    key === "on_time_rate";
+  const txt = isRate ? `${sign}${(d * 100).toFixed(1)}pt`
+    : Number.isInteger(v) && Number.isInteger(cv) ? `${sign}${d}`
+    : `${sign}${d.toFixed(1)}`;
+  let cls = "";
+  if (HIGHER_BETTER.has(key)) cls = d > 0 ? " good" : " bad";
+  else if (LOWER_BETTER.has(key)) cls = d < 0 ? " good" : " bad";
+  return `<span class="diff${cls}">(${txt})</span>`;
+}
+function card(label, valueHtml, sub) {
   return `<div class="card"><div class="label">${label}</div>` +
-    `<div class="value">${value}</div><div class="sub">${sub || ""}</div></div>`;
+    `<div class="value">${valueHtml}</div><div class="sub">${sub || ""}</div></div>`;
 }
 function renderSummary() {
-  const d = R.data, x = d.total;
+  const d = R.data, x = d.total, cx = R.cmpData ? R.cmpData.total : null;
+  const v = (k, fn) => esc((fn || (z => fmt(k, z)))(x[k])) +
+    (cx ? diffBadge(k, x[k], cx[k]) : "");
   const modeDone = x.completed_lots_period;
-  let h = card("投入ロット累計", fmt("released_lots", x.released_lots));
-  h += card("完了ロット累計", fmt("completed_lots", x.completed_lots),
-    `集計期間の完了: ${fmt("completed_lots_period", modeDone)}`);
-  h += card("WIP（瞬時値）", fmt("wip", x.wip),
-    `グループ待ち ${fmt("wip_wait",x.wip_wait)} / 設備上 ${fmt("wip_equip",x.wip_equip)} / 搬送等 ${fmt("wip_other",x.wip_other)}`);
-  h += card("平均サイクルタイム", timeLabel(x.avg_cycle_time),
-    "選択集計期間に完了したロット");
-  h += card("全設備稼働率", fmt("utilization", x.utilization),
-    `BUSY/稼働可能時間 · 総時間比 ${fmt("utilization_gross",x.utilization_gross)}`);
-  h += card("平均ディスパッチ待ち", timeLabel(x.dispatch_wait_avg),
-    `最大 ${timeLabel(x.dispatch_wait_max)} / 搬入〜開始 ${timeLabel(x.reserved_start_wait_avg)}`);
-  h += card("完了工程", fmt("completed_steps", x.completed_steps),
-    `平均処理 ${timeLabel(x.avg_process_time)} (段取り除く)` +
-    (d.has_wafers ? ` / ウェハ ${fmt("wafer_count",x.wafer_count)}` : ""));
+  let h = card("投入ロット累計", v("released_lots"));
+  h += card("完了ロット累計", v("completed_lots"),
+    `集計期間の完了: ${esc(fmt("completed_lots_period", modeDone))}` +
+    (cx ? ` (比較 ${esc(fmt("completed_lots", cx.completed_lots))})` : ""));
+  h += card("WIP（瞬時値）", v("wip"),
+    `グループ待ち ${esc(fmt("wip_wait",x.wip_wait))} / 設備上 ${esc(fmt("wip_equip",x.wip_equip))} / 搬送等 ${esc(fmt("wip_other",x.wip_other))}`);
+  h += card("平均サイクルタイム", v("avg_cycle_time", timeLabel),
+    cx ? `比較: ${esc(timeLabel(cx.avg_cycle_time))}` : "選択集計期間に完了したロット");
+  h += card("全設備稼働率", v("utilization"),
+    `BUSY/稼働可能時間 · 総時間比 ${esc(fmt("utilization_gross",x.utilization_gross))}`);
+  h += card("平均ディスパッチ待ち", v("dispatch_wait_avg", timeLabel),
+    `最大 ${esc(timeLabel(x.dispatch_wait_max))} / 搬入〜開始 ${esc(timeLabel(x.reserved_start_wait_avg))}`);
+  h += card("完了工程", v("completed_steps"),
+    `平均処理 ${esc(timeLabel(x.avg_process_time))} (段取り除く)` +
+    (d.has_wafers ? ` / ウェハ ${esc(fmt("wafer_count",x.wafer_count))}` : ""));
   if (x.on_time_rate != null)
-    h += card("納期遵守率", fmt("on_time_rate", x.on_time_rate));
+    h += card("納期遵守率", v("on_time_rate"));
   if (d.warnings && d.warnings.length)
     h += `<div id="warnings">${d.warnings.map(esc).join("<br>")}</div>`;
   $("summary").innerHTML = h;
@@ -201,14 +295,26 @@ function renderTable() {
   const start = Math.max(0, Math.floor(wrap.scrollTop/rowH)-10);
   const end = Math.min(rows.length, start+chunk);
   const sp = (n) => n ? `<tr aria-hidden="true"><td colspan="${cols.length}" style="height:${n*rowH}px;padding:0;border:0"></td></tr>` : "";
+  const cmpMap = new Map();
+  if (R.cmpData) {
+    const src = R.tab === "groups" ? (R.cmpData.groups || []) : (R.cmpData.equips || []);
+    for (const cr of src)
+      cmpMap.set(R.tab === "groups" ? cr.tool_group : cr.equip_id, cr);
+  }
   let body=sp(start);
   for (let i=start;i<end;i++) {
     const r=rows[i];
     const scope = R.tab === "groups" ? "group" : "equip";
     const id = scope === "group" ? r.tool_group : r.equip_id;
+    const cr = cmpMap.get(id);
     const selected = R.chartScope === scope && R.chartIds.includes(id);
     body += `<tr data-chart-id="${esc(id)}" class="${selected ? "chart-selected" : ""}">` +
-      `${cols.map(([k]) => `<td>${esc(fmt(k,valueOf(r,k)))}</td>`).join("")}</tr>`;
+      `${cols.map(([k], ci) => {
+        const val = valueOf(r, k);
+        const extra = cr ? diffBadge(k, val, valueOf(cr, k))
+          : (R.cmpData && ci === 0 ? `<span class="diff">(新規)</span>` : "");
+        return `<td>${esc(fmt(k, val))}${extra}</td>`;
+      }).join("")}</tr>`;
   }
   body += sp(rows.length-end);
   table.querySelector("tbody").innerHTML = body ||
@@ -287,8 +393,12 @@ function downloadCsv() {
 function bind() {
   $("run").onchange=async()=>{R.run=$("run").value;R.t=0;
     R.chartIds=R.chartScope==="total"?["total"]:[];
-    $("viewer").href=`index.html?run=${encodeURIComponent(R.run)}`;
+    renderCmpSelect(); syncTime();
     await refreshRun();};
+  if ($("cmpRun")) $("cmpRun").onchange=async()=>{
+    R.cmpRun=$("cmpRun").value;
+    await Promise.all([fetchResults(), fetchSeries()]);
+  };
   $("refresh").onclick=refreshRun;
   $("slider").oninput=()=>chooseTime(+$("slider").value*60);
   for (const id of ["day","hour","minute"])

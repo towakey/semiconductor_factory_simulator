@@ -10,8 +10,11 @@ const V = {
   lay: null, win: { t0: -1, t1: -1, data: null },
   fetching: false, lastKpiFetch: 0, sel: null,
   zoom: 1, panX: 0, panY: 0, lastFetchTs: 0,
+  runs: [], modelRevs: {},
 };
 const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g,
+  c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const cv = $("cv"), ctx = cv.getContext("2d");
 
 async function api(action, params, method, body) {
@@ -29,29 +32,200 @@ async function api(action, params, method, body) {
   return r.json();
 }
 
-// ---------- 初期化 ----------
-async function init() {
+// ---------- 初期化・run/モデル連携 ----------
+function formatRunLabel(x) {
+  let dt = "";
+  const m1 = String(x.started_at || "").match(/^\d{4}-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+  const m2 = String(x.run_id || "").match(/^\d{4}(\d{2})(\d{2})-(\d{2})(\d{2})/);
+  const m = m1 || m2;
+  if (m) dt = `${m[1]}/${m[2]} ${m[3]}:${m[4]}`;
+  const shortId = String(x.run_id || "").split("-").pop();
+  const parts = [];
+  if (x.label) parts.push(`[${x.label}]`);
+  if (dt) parts.push(dt);
+  if (x.model) parts.push(x.model + (x.rule ? "/" + x.rule : ""));
+  return `${parts.join("  ")} (${x.status || "?"}) #${shortId}`;
+}
+function updateDurHint() {
+  const el = $("durDays"), inp = $("duration");
+  if (!el || !inp) return;
+  const m = +inp.value || 0;
+  if (m <= 0) { el.textContent = ""; return; }
+  el.textContent = m >= 1440
+    ? `= ${(m / 1440).toFixed(m % 1440 ? 1 : 0)}日`
+    : `= ${(m / 60).toFixed(m % 60 ? 1 : 0)}時間`;
+}
+async function refreshModels() {
   const r = await api("models");
-  $("model").innerHTML = r.models.map(m =>
-    `<option>${m}</option>`).join("");
-  await refreshRuns();
-  const requestedRun = new URLSearchParams(location.search).get("run");
-  if (requestedRun && [...$("run").options].some(o => o.value === requestedRun)) {
-    $("run").value = requestedRun;
-    await loadRun(requestedRun);
+  V.modelRevs = r.revisions || {};
+  const sel = $("model"), cur = sel.value;
+  sel.innerHTML = (r.models || []).map(m =>
+    `<option value="${esc(m)}">${esc(m)}</option>`).join("");
+  if (cur && (r.models || []).includes(cur)) sel.value = cur;
+}
+function renderRunSelect() {
+  const sel = $("run"), cur = sel.value, m = $("model").value;
+  const opt = x => `<option value="${esc(x.run_id)}"` +
+    `${x.run_id === cur ? " selected" : ""}>${esc(formatRunLabel(x))}</option>`;
+  const same = V.runs.filter(x => x.model === m);
+  const other = V.runs.filter(x => x.model !== m);
+  let html = "<option value=''>-</option>";
+  if (same.length && other.length) {
+    html += `<optgroup label="選択中モデル (${esc(m)})">${same.map(opt).join("")}</optgroup>`;
+    html += `<optgroup label="他のモデル">${other.map(opt).join("")}</optgroup>`;
+  } else {
+    html += V.runs.map(opt).join("");
   }
+  sel.innerHTML = html;
+  if (cur && V.runs.some(x => x.run_id === cur)) sel.value = cur;
+  updateRunNotice();
+}
+function updateRunNotice() {
+  const bar = $("runNotice");
+  if (!bar) return;
+  if (window.LE && LE.on) { bar.hidden = true; return; }
+  const rid = $("run").value;
+  const info = V.runs.find(x => x.run_id === rid);
+  const selModel = $("model").value;
+  if (!info) { bar.hidden = true; return; }
+  bar.innerHTML = "";
+  const addBtn = (label, fn) => {
+    const b = document.createElement("button");
+    b.className = "btn-warn"; b.textContent = label; b.onclick = fn;
+    bar.appendChild(b);
+  };
+  if (info.model && info.model !== selModel) {
+    const span = document.createElement("span");
+    span.textContent = `表示中の run はモデル「${info.model}」の結果です（上部の選択モデル: ${selModel}）`;
+    bar.appendChild(span);
+    const latestSame = V.runs.find(x => x.model === selModel);
+    if (latestSame) {
+      addBtn(`${selModel} の最新 run を表示`, () => {
+        $("run").value = latestSame.run_id;
+        V.lay = null; V.t = 0; loadRun(latestSame.run_id);
+      });
+    }
+    addBtn(`モデル選択を ${info.model} に合わせる`, () => {
+      $("model").value = info.model; renderRunSelect();
+    });
+    addBtn(`${selModel} で新規実行`, () => $("btnRun").click());
+    bar.hidden = false;
+    return;
+  }
+  const curRev = V.modelRevs[selModel];
+  if (info.snapshot_rev && curRev && info.snapshot_rev !== curRev) {
+    const span = document.createElement("span");
+    span.textContent = "この run は編集前の設定・レイアウトで実行されたものです。現在の変更を反映するには再実行してください。";
+    bar.appendChild(span);
+    addBtn("今の設定で再実行", () => $("btnRun").click());
+    bar.hidden = false;
+    return;
+  }
+  bar.hidden = true;
+}
+async function refreshModelsAndNotice() {
+  await refreshModels();
+  updateRunNotice();
+}
+async function init() {
+  await refreshModels();
+  const qs = new URLSearchParams(location.search);
+  const reqModel = qs.get("model");
+  if (reqModel && [...$("model").options].some(o => o.value === reqModel))
+    $("model").value = reqModel;
+  await refreshRuns();
+  const reqRun = qs.get("run");
+  let initial = (reqRun && V.runs.some(x => x.run_id === reqRun)) ? reqRun : "";
+  if (!initial) {
+    const m = $("model").value;
+    const hit = V.runs.find(x => x.model === m) || V.runs[0];
+    if (hit) initial = hit.run_id;
+  }
+  if (initial) {
+    $("run").value = initial;
+    if (reqRun) {
+      const inf = V.runs.find(x => x.run_id === reqRun);
+      if (inf && inf.model && !reqModel &&
+          [...$("model").options].some(o => o.value === inf.model)) {
+        $("model").value = inf.model;
+        renderRunSelect();
+      }
+    }
+    await loadRun(initial);
+    const reqT = qs.get("t");
+    if (reqT !== null && Number.isFinite(+reqT) && V.lay) {
+      const dur = +V.lay.meta.duration || 0;
+      V.t = Math.max(0, dur ? Math.min(dur, +reqT) : +reqT);
+      $("seek").value = Math.min(V.t, +$("seek").max);
+      ensureWindow();
+      updateKpi(V.t);
+    }
+  }
+  updateDurHint();
   fit();
   requestAnimationFrame(frame);
   setInterval(pollStatus, 2500);
+  if (qs.get("edit") === "1" && typeof leEnter === "function") leEnter();
 }
+if ($("btnModelEdit")) {
+  $("btnModelEdit").onclick = async () => {
+    if (typeof LE !== "undefined" && LE.on) {
+      if (LE.dirty && !confirm("レイアウトの未保存変更を破棄してモデル設定へ移動しますか？"))
+        return;
+      LE.dirty = false;
+      await leApi("layout_unlock", { model: LE.model, client_id: LE.cid }, true);
+      LE.readonly = true;   // beforeunload の重複 unlock を抑止
+    }
+    location.href = "modeledit.html?model=" + encodeURIComponent($("model").value);
+  };
+}
+$("duration").oninput = updateDurHint;
+$("durPreset").onchange = e => {
+  if (e.target.value) { $("duration").value = e.target.value; updateDurHint(); }
+  e.target.value = "";
+};
+$("btnRunLabel").onclick = async () => {
+  const rid = $("run").value;
+  if (!rid) return;
+  const info = V.runs.find(x => x.run_id === rid) || {};
+  const next = prompt("run のメモを入力してください(空欄で消去):", info.label || "");
+  if (next === null) return;
+  const r = await api("run_label", {}, "POST", { run: rid, label: next });
+  if (!r.ok) { alert("メモ保存失敗: " + r.error); return; }
+  await refreshRuns();
+};
+$("btnRunDel").onclick = async () => {
+  const rid = $("run").value;
+  if (!rid) return;
+  const info = V.runs.find(x => x.run_id === rid) || {};
+  if (info.status === "running" || info.status === "queued") {
+    alert("実行中の run はキャンセルしてから削除してください。");
+    return;
+  }
+  if (!confirm(`run「${formatRunLabel(info)}」を削除しますか？\n(元に戻せません)`)) return;
+  const r = await api("run_delete", {}, "POST", { run: rid });
+  if (!r.ok) { alert("削除失敗: " + r.error); return; }
+  V.lay = null; V.t = 0; V.playing = false;
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  $("run").value = "";
+  await refreshRuns();
+  const hit = V.runs.find(x => x.model === $("model").value) || V.runs[0];
+  if (hit) { $("run").value = hit.run_id; await loadRun(hit.run_id); }
+  else { $("status").textContent = "待機"; updateRunNotice(); }
+};
 async function refreshRuns() {
   const r = await api("runs");
-  const sel = $("run"), cur = sel.value;
-  sel.innerHTML = "<option value=''>-</option>" +
-    (r.runs || []).map(x =>
-      `<option value="${x.run_id}" ${x.run_id === cur ? "selected" : ""}>` +
-      `${x.run_id} (${x.status})</option>`).join("");
+  V.runs = r.runs || [];
+  renderRunSelect();
 }
+$("model").onchange = () => {
+  renderRunSelect();
+  if (!$("run").value) {
+    const hit = V.runs.find(x => x.model === $("model").value);
+    if (hit) { $("run").value = hit.run_id; loadRun(hit.run_id); }
+  }
+};
+window.addEventListener("focus", () => { refreshModelsAndNotice(); });
 
 // ---------- 実行 ----------
 $("btnRun").onclick = async () => {
@@ -59,6 +233,7 @@ $("btnRun").onclick = async () => {
     model: $("model").value, rule: $("rule").value,
     seed: +$("seed").value, duration: +$("duration").value });
   if (!r.ok) { $("status").textContent = "失敗: " + r.error; return; }
+  await refreshModels();
   await refreshRuns();
   $("run").value = r.run_id;
   $("btnCancel").disabled = false;
@@ -95,11 +270,75 @@ async function loadRun(rid) {
   V.win = { t0: -1, t1: -1, data: null };
   fit();
   $("seek").max = Math.floor(+r.meta.duration || 1000);
+  drawSeekTicks();
+  updateRunNotice();
 }
-$("run").onchange = () => { V.lay = null; V.t = 0; loadRun($("run").value); };
+function fmtClock(t) {
+  const m = Math.max(0, Math.floor(+t || 0));
+  return `${Math.floor(m / 1440)}d ${String(Math.floor(m % 1440 / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+}
+function drawSeekTicks() {
+  const c = $("seekTicks");
+  if (!c) return;
+  const w = Math.max(1, c.clientWidth || 400), h = 9;
+  c.width = w; c.height = h;
+  const tc = c.getContext("2d");
+  tc.clearRect(0, 0, w, h);
+  tc.fillStyle = "#181c22"; tc.fillRect(0, 0, w, h);
+  if (!V.lay) return;
+  const dur = Math.max(1, +V.lay.meta.duration || 1);
+  for (const m of V.lay.markers || []) {
+    const x0 = Math.floor((m.t / dur) * w);
+    const x1 = Math.max(x0 + 2, Math.ceil(((m.t_end || m.t) / dur) * w));
+    tc.fillStyle = m.kind === "down" ? "#ff5252" : "#ffb300";
+    tc.fillRect(x0, m.kind === "down" ? 0 : 4, x1 - x0, m.kind === "down" ? 5 : 5);
+  }
+}
+function markerNear(clientX) {
+  const c = $("seekTicks");
+  if (!c || !V.lay || !(V.lay.markers || []).length) return null;
+  const r = c.getBoundingClientRect();
+  const dur = Math.max(1, +V.lay.meta.duration || 1);
+  const f = Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)));
+  const t = f * dur, tol = (6 / Math.max(1, r.width)) * dur;
+  let best = null, bd = Infinity;
+  for (const m of V.lay.markers) {
+    const d = t >= m.t && t <= (m.t_end || m.t) ? 0 : Math.min(Math.abs(t - m.t), Math.abs(t - (m.t_end || m.t)));
+    if (d <= tol && d < bd) { bd = d; best = m; }
+  }
+  return best;
+}
+if ($("seekTicks")) {
+  $("seekTicks").addEventListener("mousemove", e => {
+    const m = markerNear(e.clientX);
+    $("seekTicks").title = m
+      ? `${m.kind === "down" ? "故障(DOWN)" : "ストッカー満杯"}: ${m.id} (${fmtClock(m.t)}〜${fmtClock(m.t_end)}) — クリックで移動`
+      : "赤=故障(DOWN) / 橙=ストッカー満杯 (クリックで移動)";
+  });
+  $("seekTicks").addEventListener("click", e => {
+    if (!V.lay) return;
+    const m = markerNear(e.clientX);
+    const r = $("seekTicks").getBoundingClientRect();
+    const dur = Math.max(1, +V.lay.meta.duration || 1);
+    const f = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+    V.t = m ? m.t : f * dur;
+    if (m) V.sel = m.id;
+    V.playing = false;
+    V.win = { t0: -1, t1: -1, data: null };
+    $("seek").value = Math.min(V.t, +$("seek").max);
+    ensureWindow();
+    updateKpi(V.t);
+  });
+  window.addEventListener("resize", drawSeekTicks);
+}
+$("run").onchange = () => {
+  V.lay = null; V.t = 0;
+  if ($("run").value) loadRun($("run").value); else { drawSeekTicks(); updateRunNotice(); }
+};
 $("btnResults").onclick = () => {
-  const q = $("run").value
-    ? "?run=" + encodeURIComponent($("run").value) : "";
+  const rid = $("run").value;
+  const q = rid
+    ? `?run=${encodeURIComponent(rid)}&t=${Math.floor(V.t)}` : "";
   location.href = "results.html" + q;
 };
 
@@ -321,12 +560,19 @@ function draw() {
   for (const e of V.lay.equipments) {
     const row = S.es[e.equip_id];
     const state = row ? row[1] : "IDLE";
+    const pw = e.w || EQUIP_W, ph = e.h || EQUIP_H;
+    const np = Math.max(1, e.ports || 1);
+    const occ = (S.pl && S.pl[e.equip_id]) || [];
     ctx.fillStyle = STATE_COLORS[state] || "#888";
-    shapePath(ctx, e.shape || "rect", sx(e.x), sy(e.y),
-              sw(e.w || EQUIP_W), sw(e.h || EQUIP_H));
+    shapePath(ctx, e.shape || "rect", sx(e.x), sy(e.y), sw(pw), sw(ph));
     ctx.fill();
-    ctx.strokeStyle = V.sel === e.equip_id ? "#fff" : "#333";
-    ctx.strokeRect(sx(e.x), sy(e.y), sw(e.w || EQUIP_W), sw(e.h || EQUIP_H));
+    const portFull = np >= 2 && occ.length >= np;
+    ctx.lineWidth = (V.sel === e.equip_id || state === "DOWN" || portFull) ? 2.5 : 1;
+    ctx.strokeStyle = V.sel === e.equip_id ? "#fff"
+      : state === "DOWN" ? "#ff5252"
+      : portFull ? "#ffb300" : "#333";
+    ctx.strokeRect(sx(e.x), sy(e.y), sw(pw), sw(ph));
+    ctx.lineWidth = 1;
     ctx.fillStyle = "#000"; ctx.font = "9px sans-serif";
     ctx.fillText(e.equip_id, sx(e.x) + 2, sy(e.y) + 2);
     if (row && row[2]) {
@@ -334,9 +580,6 @@ function draw() {
       ctx.fillText(String(row[2]).split(",")[0], sx(e.x) + 2, sy(e.y) + 14);
     }
     // ポート(下辺の小枠): 処理中=黄 / 待機=水色 / 空き=黒
-    const pw = e.w || EQUIP_W, ph = e.h || EQUIP_H;
-    const np = Math.max(1, e.ports || 1);
-    const occ = (S.pl && S.pl[e.equip_id]) || [];
     const slotW = Math.min(6, (pw - 4) / np), gap = (pw - slotW * np) / (np + 1);
     for (let pi = 0; pi < np; pi++) {
       const px = sx(e.x + gap * (pi + 1) + slotW * pi),
@@ -362,24 +605,34 @@ function draw() {
   // ストッカー
   for (const s of V.lay.stockers) {
     const n = (S.sl[s.stocker_id] || []).length;
-    const full = n >= s.capacity;
+    const cap = Math.max(1, s.capacity);
+    const full = n >= cap, high = !full && n / cap >= 0.8;
     ctx.fillStyle = "#28425f";
     ctx.fillRect(sx(s.x), sy(s.y), sw(s.w || STOCKER_W), sw(s.h || STOCKER_H));
     // 容量ぶんのスロット枠(ラベル用に上部 12 論理単位を空ける)
     const SW = s.w || STOCKER_W, SH = s.h || STOCKER_H;
-    const cap = Math.max(1, s.capacity), gy = 12, gh = SH - gy - 2, gw = SW - 4;
+    const gy = 12, gh = SH - gy - 2, gw = SW - 4;
     const cols = Math.ceil(Math.sqrt(cap * gw / gh)), rows = Math.ceil(cap / cols);
     const cw = gw / cols, ch = gh / rows;
     for (let i = 0; i < cap; i++) {
       const cx = sx(s.x + 2 + (i % cols) * cw), cy = sy(s.y + gy + Math.floor(i / cols) * ch);
-      if (i < n) { ctx.fillStyle = full ? "#e53935" : "#42a5f5"; ctx.fillRect(cx, cy, sw(cw) - 0.5, sw(ch) - 0.5); }
-      else { ctx.strokeStyle = "#4a6584"; ctx.lineWidth = 0.5; ctx.strokeRect(cx, cy, sw(cw) - 0.5, sw(ch) - 0.5); }
+      if (i < n) {
+        ctx.fillStyle = full ? "#e53935" : high ? "#ffa726" : "#42a5f5";
+        ctx.fillRect(cx, cy, sw(cw) - 0.5, sw(ch) - 0.5);
+      } else {
+        ctx.strokeStyle = "#4a6584"; ctx.lineWidth = 0.5;
+        ctx.strokeRect(cx, cy, sw(cw) - 0.5, sw(ch) - 0.5);
+      }
     }
-    ctx.lineWidth = 1;
-    ctx.strokeStyle = full ? "#ff8a80" : "#7c8ba0";
+    ctx.lineWidth = (V.sel === s.stocker_id || full || high) ? 2.5 : 1;
+    ctx.strokeStyle = V.sel === s.stocker_id ? "#fff"
+      : full ? "#ff5252" : high ? "#ffb300" : "#7c8ba0";
     ctx.strokeRect(sx(s.x), sy(s.y), sw(SW), sw(SH));
-    ctx.fillStyle = "#fff"; ctx.font = "9px sans-serif";
-    ctx.fillText(`${s.stocker_id} ${n}/${s.capacity}`, sx(s.x) + 2, sy(s.y) + 2);
+    ctx.lineWidth = 1;
+    ctx.fillStyle = full ? "#ffcdd2" : high ? "#ffe082" : "#fff";
+    ctx.font = "9px sans-serif";
+    ctx.fillText(`${s.stocker_id} ${n}/${s.capacity}${full ? " 満杯" : ""}`,
+                 sx(s.x) + 2, sy(s.y) + 2);
   }
   // AGV
   const agvIds = [...new Set(S.am.map(r => r[0]))];
@@ -447,16 +700,28 @@ async function updateKpi(t) {
     lg.insertAdjacentHTML("beforeend", "<h3>形状</h3>" +
       Object.entries(seen).map(([tg, sh]) =>
         `<span class="lg" style="background:#263238;color:#cfe">${tg}:${sh}</span>`
-      ).join("")) +
-      `<span class="lg" style="color:#8aa">下辺小枠=ポート(処理=状態色/待機=水色)、白●=ロット</span>` +
-      `<span class="lg" style="color:#8aa">■AGV(灰青=空走・待機/紫=搬送中)</span>`;
+      ).join(""));
+  }
+  const alerts = [];
+  if (V.lay) {
+    const S = stateAt(t);
+    for (const s of V.lay.stockers) {
+      const n = (S.sl[s.stocker_id] || []).length;
+      if (n / Math.max(1, s.capacity) >= 0.8)
+        alerts.push(`${s.stocker_id}(${n}/${s.capacity})`);
+    }
+    for (const e of V.lay.equipments) {
+      const row = S.es[e.equip_id];
+      if (row && row[1] === "DOWN") alerts.push(`${e.equip_id}(DOWN)`);
+    }
   }
   $("kpiBody").textContent =
     `WIP ${k.wip ? k.wip.total : "-"}  完了 ${k.completed ? k.completed.total : "-"}\n` +
     (k.util ? Object.entries(k.util).map(([g, v]) =>
       `${g} ${(v * 100).toFixed(0)}%`).join("  ") : "") +
     `\nAGV ${k.agv_util ? (k.agv_util.total * 100).toFixed(1) : "-"}%` +
-    `  CL ${k.cl_util ? (k.cl_util.total * 100).toFixed(1) : "-"}%`;
+    `  CL ${k.cl_util ? (k.cl_util.total * 100).toFixed(1) : "-"}%` +
+    (alerts.length ? `\n要注意: ${alerts.join(" ")}` : "");
 }
 
 // ---------- 選択 ----------

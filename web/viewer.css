@@ -25,9 +25,21 @@ aside pre { font:11px/1.5 Consolas,monospace; white-space:pre-wrap;
 footer#player { display:flex; gap:8px; align-items:center; padding:6px 10px;
   background:#262b33; border-top:1px solid #111; }
 #clock { font:14px Consolas,monospace; min-width:90px; }
-#seek { flex:1; }
+#seekWrap { flex:1; display:flex; flex-direction:column; gap:1px; min-width:120px; }
+#seekTicks { width:100%; height:9px; display:block; cursor:pointer; border-radius:2px; }
+#seek { width:100%; margin:0; }
 #warnList { max-height:140px; overflow-y:auto; }
 #warnList div { cursor:pointer; padding:1px 4px; }
 #warnList div:hover { background:#334; }
 .edbar { display:flex; gap:6px; align-items:center; padding:4px 8px;
   background:#2a2438; flex-wrap:wrap; }
+.notice-bar { display:flex; gap:8px; align-items:center; padding:4px 10px;
+  background:#433415; border-bottom:1px solid #6b5320; color:#ffe0a3;
+  font-size:12px; flex-wrap:wrap; }
+.notice-bar[hidden] { display:none; }
+.btn-warn { background:#5c3d10; border-color:#a87424; color:#ffe7b8; }
+.btn-warn:hover { background:#734d15; }
+.le-props { display:grid; grid-template-columns:auto 1fr; gap:4px 6px;
+  align-items:center; background:#1a1e23; padding:6px; border-radius:4px;
+  margin-bottom:10px; font-size:11px; }
+.le-props input,.le-props select { width:100%; font-size:11px; padding:2px 4px; }

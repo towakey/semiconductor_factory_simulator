@@ -44,20 +44,31 @@ async function meLoadModels() {
   $m("meModel").innerHTML = r.models.map(m =>
     `<option ${m === q ? "selected" : ""}>${m}</option>`).join("");
 }
-async function meLoad() {
+async function meLoad(forceLock) {
   ME.model = $m("meModel").value;
+  if (forceLock) {
+    const fk = await mApi("model_lock",
+      { model: ME.model, client_id: ME.cid, force: true }, true);
+    if (!fk.ok) { alert("ロック引継ぎ失敗: " + fk.error); return; }
+  }
   const r = await mApi("model_files",
                        { model: ME.model, client_id: ME.cid });
   if (!r.ok) { alert("model_files: " + r.error); return; }
   ME.files = r.files; ME.spec = r.spec; ME.simSpec = r.sim_spec;
   ME.rev = r.revision;
+  ME.canEdit = !!r.can_edit;
   ME.readonly = !r.can_edit || (r.lock.locked && !r.lock.mine);
   if (r.can_edit && !r.lock.mine) {
     const lk = await mApi("model_lock",
       { model: ME.model, client_id: ME.cid }, true);
     if (!lk.ok) {
+      const msg = "他のタブ/ユーザーが編集中です: " + (lk.owner || "?") +
+        (lk.remaining ? " (残り " + lk.remaining + " 秒)" : "") +
+        "\n\nロックを引き継いで編集しますか？\n(キャンセルすると読み取り専用で開きます)";
+      if (confirm(msg)) return meLoad(true);
       ME.readonly = true;
-      alert("他のユーザーが編集中です: " + (lk.owner || "?") + (lk.remaining ? "(残り " + lk.remaining + " 秒)" : ""));
+    } else {
+      ME.readonly = false;
     }
   }
   // ref 先(=主キー列)の集合 "file:col"。リネーム対象の判定に使う。
@@ -76,7 +87,18 @@ function meStatus() {
     (ME.readonly ? "読み取り専用 " : "") +
     (ME.dirty ? "未保存変更あり" : "保存済み") +
     (ME.notice ? " / " + ME.notice : "");
+  const tl = $m("meTakeLock");
+  if (tl) tl.hidden = !(ME.readonly && ME.canEdit);
+  const bk = $m("meBack");
+  if (bk && ME.model) bk.href = "index.html?model=" + encodeURIComponent(ME.model);
+  const tl2 = $m("meToLayout");
+  if (tl2 && ME.model)
+    tl2.href = "index.html?model=" + encodeURIComponent(ME.model) + "&edit=1";
 }
+$m("meTakeLock").onclick = () => {
+  if (!ME.dirty || confirm("未保存の変更を破棄して最新状態を引き継ぎますか？"))
+    meLoad(true);
+};
 $m("meModel").onchange = () => { if (meConfirmDirty()) meLoad(); };
 function meConfirmDirty() {
   return !ME.dirty || confirm("未保存の変更を破棄しますか?");
@@ -158,8 +180,10 @@ function meHasErr(fn, ri, col) {
 function meRenderTable(fn) {
   const t = ME.files[fn], spec = specOf(fn);
   let html = `<h3>${fn}</h3><table><tr>`;
-  html += spec.map((c, i) =>
-    `<th title="${esc(c[5])}">${c[0]}${c[1] ? "*" : ""}</th>`).join("");
+  html += spec.map(c =>
+    `<th title="${esc(c[5])}"><div>${c[0]}${c[1] ? "*" : ""}</div>` +
+    `<div class="th-sub">${esc(c[5])}</div></th>`).join("");
+  if (fn === "sim.csv") html += `<th><div>説明</div><div class="th-sub">単位・意味</div></th>`;
   html += `<th></th></tr>`;
   const rows = fn === "routes.csv" && ME.routeFilter
     ? t.rows.map((r, i) => [r, i]).filter(([r]) =>
@@ -167,13 +191,14 @@ function meRenderTable(fn) {
     : t.rows.map((r, i) => [r, i]);
   for (const [row, ri] of rows) {
     html += `<tr>`;
+    const simKey = fn === "sim.csv" ? row[t.cols.indexOf("key")] : "";
+    const simSo = simKey ? ME.simSpec[simKey] : null;
     for (let ci = 0; ci < t.cols.length; ci++) {
       const col = t.cols[ci];
       let spec2 = spec.find(c => c[0] === col);
       if (fn === "sim.csv" && col === "value" && !spec2) spec2 = null;
       if (fn === "sim.csv" && col === "value") {
-        const key = row[t.cols.indexOf("key")];
-        const so = ME.simSpec[key];
+        const so = simSo;
         if (so && so[0] === "enum")
           spec2 = [col, 0, "enum", so[1], "", so[2]];
         else if (so && so[0] && so[0].startsWith("ref:"))
@@ -183,6 +208,8 @@ function meRenderTable(fn) {
       }
       html += cellHtml(fn, ri, ci, col, row[ci], spec2);
     }
+    if (fn === "sim.csv")
+      html += `<td class="sim-desc">${esc(simSo ? simSo[2] : "")}</td>`;
     html += `<td class="rowbtns">` +
       `<button data-a="dup" data-r="${ri}" title="複製">⧉</button>` +
       `<button data-a="del" data-r="${ri}" title="削除">✕</button>` +
@@ -392,7 +419,11 @@ async function meSave() {
   if (!r.ok) {
     if (r.error === "revision")
       alert("他の人が保存しました。再読込してください。");
-    else if (r.error === "validation" || r.error === "invalid") {
+    else if (r.error === "locked" || r.error === "no_lock") {
+      ME.readonly = true; ME.notice = "ロックが他タブに引き継がれました";
+      meStatus(); meRenderTabs();
+      alert("ロックが他タブに引き継がれているため保存できません。必要なら「ロックを引き継いで編集」から再度開き直してください。");
+    } else if (r.error === "validation" || r.error === "invalid") {
       ME.errs = (r.detail || []).map(s => meErrLine(s));
       meRenderTabs();
       alert("保存できません(検証エラー)");
@@ -439,9 +470,16 @@ window.addEventListener("keydown", e => {
   if (e.ctrlKey && e.key === "z") { e.preventDefault(); meUndo(); }
   if (e.ctrlKey && e.key === "y") { e.preventDefault(); meRedo(); }
 });
-setInterval(() => {
-  if (ME.model && !ME.readonly)
-    mApi("model_lock", { model: ME.model, client_id: ME.cid }, true);
+setInterval(async () => {
+  if (ME.model && !ME.readonly) {
+    const hr = await mApi("model_lock",
+      { model: ME.model, client_id: ME.cid }, true);
+    if (!hr.ok && !ME.readonly) {
+      ME.readonly = true;
+      ME.notice = "別タブにロックが引き継がれました";
+      meStatus(); meRenderTabs();
+    }
+  }
 }, 60000);
 
 (async () => { await meLoadModels(); await meLoad(); })();

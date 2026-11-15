@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -33,7 +34,8 @@ MAX_ROWS = 50000
 GET_ACTIONS = {"models", "runs", "status", "layout", "window", "kpi",
                "summary", "results", "results_series", "model_layout",
                "model_files"}
-POST_ACTIONS = {"start", "cancel", "layout_lock", "layout_unlock",
+POST_ACTIONS = {"start", "cancel", "run_label", "run_delete",
+                "layout_lock", "layout_unlock",
                 "layout_save", "layout_auto", "model_validate",
                 "model_lock", "model_unlock", "model_save", "model_clone"}
 CT_ALLOWED = ("application/json", "application/x-www-form-urlencoded")
@@ -216,6 +218,7 @@ def _start(params, cfg, remote_user):
                 fo.write(fi.read())
     job = {"status": "queued", "model": model, "rule": rule,
            "seed": seed_i, "duration": dur, "run_id": run_id,
+           "snapshot_rev": _full_rev(cfg_dst),
            "started_at": datetime.datetime.now().isoformat(
                timespec="seconds")}
     _write_job(run_dir, job)
@@ -306,6 +309,37 @@ def _mark_db_status(run_dir, status):
         pass
 
 
+def _run_label(params, cfg, remote_user):
+    run = params.get("run", "")
+    if not _valid_run(run):
+        return _err(400, "bad_run")
+    if not _can_edit(cfg, remote_user):
+        return _err(403, "forbidden")
+    raw = str(params.get("label") or "")
+    label = re.sub(r"[\x00-\x1f\x7f]", "", raw).strip()[:80]
+    d = _run_dir(run)
+    job = _job(d)
+    job["label"] = label
+    _write_job(d, job)
+    return 200, {"ok": True, "label": label}
+
+
+def _run_delete(params, cfg, remote_user):
+    run = params.get("run", "")
+    if not _valid_run(run):
+        return _err(400, "bad_run")
+    if not _can_edit(cfg, remote_user):
+        return _err(403, "forbidden")
+    d = _run_dir(run)
+    job = _job(d)
+    if job.get("status") in ("queued", "running"):
+        pid = job.get("pid")
+        if not pid or _pid_alive(int(pid)):
+            return _err(409, "running")
+    shutil.rmtree(d)
+    return 200, {"ok": True}
+
+
 def _status(params):
     run = params.get("run", "")
     if not _valid_run(run):
@@ -350,24 +384,38 @@ def _status(params):
 
 
 # ---------------------------------------------------------- 読取り系
+def _full_rev(mdir):
+    return "%s:%s" % (modelstore.revision(mdir), layoutstore.revision(mdir))
+
+
 def _models(params):
     md = os.path.join(data_dir(), "models")
-    out = []
+    out, revs = [], {}
     if os.path.isdir(md):
         for name in sorted(os.listdir(md)):
-            if MODEL_RE.match(name) and \
-                    os.path.isdir(os.path.join(md, name)):
+            p = os.path.join(md, name)
+            if MODEL_RE.match(name) and os.path.isdir(p):
                 out.append(name)
-    return 200, {"ok": True, "models": out}
+                revs[name] = _full_rev(p)
+    return 200, {"ok": True, "models": out, "revisions": revs}
 
 
 def _runs(params):
     out = []
-    for name, job in _running_jobs_listing():
+    rd = os.path.join(data_dir(), "runs")
+    for name, job in reversed(_running_jobs_listing()):
+        srev = job.get("snapshot_rev")
+        if not srev:
+            cfg_dir = os.path.join(rd, name, "config")
+            if os.path.isdir(cfg_dir):
+                srev = _full_rev(cfg_dir)
         out.append({"run_id": name, "model": job.get("model"),
                     "status": job.get("status"),
                     "started_at": job.get("started_at"),
-                    "rule": job.get("rule"), "seed": job.get("seed")})
+                    "rule": job.get("rule"), "seed": job.get("seed"),
+                    "duration": job.get("duration"),
+                    "label": job.get("label") or "",
+                    "snapshot_rev": srev})
     return 200, {"ok": True, "runs": out}
 
 
@@ -453,15 +501,66 @@ def _layout(params):
                                    "x": r[2], "y": r[3]})
         except sqlite3.Error:
             pass   # 古い run(テーブル無し)は空配列
+        markers = _layout_markers(db, stockers, _f(meta.get("duration"), 0))
         return 200, {"ok": True, "areas": areas, "equipments": equips,
                      "stockers": stockers, "cl_stations": stations,
                      "cl": {"carriers": int(_f(meta.get("cl_carriers"), 1)),
                             "slots": int(_f(meta.get("cl_slots"), 1)),
                             "period": _f(meta.get("cl_period"), 0)},
                      "cl_points": cl_points, "agv_points": agv_points,
-                     "meta": meta}
+                     "markers": markers, "meta": meta}
     finally:
         db.close()
+
+
+def _layout_markers(db, stockers, duration):
+    """シークバー目盛り用: DOWN 区間とストッカー満杯区間を最大300件返す。"""
+    out = []
+    try:
+        for eid, ts, te in db.execute(
+                "SELECT equip_id, t_start, t_end FROM equip_state"
+                " WHERE state='DOWN' ORDER BY t_start LIMIT 150"):
+            out.append({"kind": "down", "id": eid, "t": ts,
+                        "t_end": duration if te is None else te})
+        caps = {s["stocker_id"]: max(1, int(s["capacity"] or 1))
+                for s in stockers}
+        by_st = {}
+        for sid, ts, te in db.execute(
+                "SELECT stocker_id, t_start, t_end FROM stocker_lots"):
+            ev = by_st.setdefault(sid, [])
+            ev.append((ts, 1))
+            ev.append((duration if te is None else te, -1))
+        for sid, ev in sorted(by_st.items()):
+            cap = caps.get(sid, 1)
+            ev.sort(key=lambda x: (x[0], x[1]))   # 同刻は出庫(-1)を先に処理
+            cur, full_t0 = 0, None
+            for t, d in ev:
+                prev = cur
+                cur += d
+                if prev < cap and cur >= cap:
+                    full_t0 = t
+                elif prev >= cap and cur < cap and full_t0 is not None:
+                    if t > full_t0 + 1e-6:
+                        if out and out[-1]["kind"] == "full" and \
+                                out[-1]["id"] == sid and \
+                                abs(out[-1]["t_end"] - full_t0) <= 1e-6:
+                            out[-1]["t_end"] = t
+                        else:
+                            out.append({"kind": "full", "id": sid,
+                                        "t": full_t0, "t_end": t})
+                    full_t0 = None
+            if full_t0 is not None and duration > full_t0 + 1e-6:
+                if out and out[-1]["kind"] == "full" and \
+                        out[-1]["id"] == sid and \
+                        abs(out[-1]["t_end"] - full_t0) <= 1e-6:
+                    out[-1]["t_end"] = duration
+                else:
+                    out.append({"kind": "full", "id": sid,
+                                "t": full_t0, "t_end": duration})
+    except sqlite3.Error:
+        pass
+    out.sort(key=lambda m: m["t"])
+    return out[:300]
 
 
 def _window(params):
@@ -1320,7 +1419,7 @@ def _model_layout(params, cfg, remote_user):
                  "structure": {fn: mfiles[fn] for fn in
                                ("equipments.csv", "areas.csv",
                                 "stockers.csv", "cleanliner.csv",
-                                "qualifications.csv")},
+                                "qualifications.csv", "tool_groups.csv")},
                  "model_revision": modelstore.revision(mdir),
                  "model_lock": modelstore.lock_status(mdir, cid or "")}
 
@@ -1333,12 +1432,13 @@ def _layout_lock(params, cfg, remote_user):
         return _err(400, "bad_client")
     if not _can_edit(cfg, remote_user):
         return _err(403, "forbidden")
+    force = bool(params.get("force"))
     mdir = _mdir(model)
-    ok, st = layoutstore.acquire_lock(mdir, cid, remote_user)
+    ok, st = layoutstore.acquire_lock(mdir, cid, remote_user, force=force)
     if not ok:
         return _err(409, "locked", owner=st.get("owner"),
                     remaining=st.get("remaining"))
-    ok2, st2 = modelstore.acquire_lock(mdir, cid, remote_user)
+    ok2, st2 = modelstore.acquire_lock(mdir, cid, remote_user, force=force)
     if not ok2:
         return _err(409, "model_locked", owner=st2.get("owner"),
                     remaining=st2.get("remaining"))
@@ -1524,7 +1624,9 @@ def _model_lock(params, cfg, remote_user):
         return _err(400, "bad_client")
     if not _can_edit(cfg, remote_user):
         return _err(403, "forbidden")
-    ok, st = modelstore.acquire_lock(_mdir(model), cid, remote_user)
+    force = bool(params.get("force"))
+    ok, st = modelstore.acquire_lock(_mdir(model), cid, remote_user,
+                                     force=force)
     if not ok:
         return _err(409, "locked", owner=st.get("owner"),
                     remaining=st.get("remaining"))
@@ -1574,6 +1676,7 @@ DISPATCH = {
     "layout_lock": _layout_lock, "layout_unlock": _layout_unlock,
     "layout_save": _layout_save, "layout_auto": _layout_auto,
     "start": _start, "cancel": _cancel,
+    "run_label": _run_label, "run_delete": _run_delete,
     "results": _results,
     "results_series": _results_series,
     "model_files": _model_files, "model_validate": _model_validate,

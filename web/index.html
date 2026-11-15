@@ -9,19 +9,30 @@
 <header id="toolbar">
   <label>モデル <select id="model"></select></label>
   <label>run <select id="run"></select></label>
+  <button id="btnRunLabel" title="選択中 run にメモを設定">メモ</button>
+  <button id="btnRunDel" title="選択中 run を削除">削除</button>
   <label>ルール <select id="rule">
     <option>FIFO</option><option>PRIORITY</option><option>EDD</option>
     <option>SPT</option><option>MIN_SETUP</option><option>CR</option>
   </select></label>
   <label>シード <input id="seed" type="number" value="1" min="0"></label>
-  <label>期間(分) <input id="duration" type="number" value="20160"></label>
+  <label>期間(分) <input id="duration" type="number" value="20160">
+    <span id="durDays" style="font-size:11px;color:#9ab">= 14日</span>
+    <select id="durPreset" title="期間プリセット">
+      <option value="">日数▼</option>
+      <option value="1440">1日</option><option value="4320">3日</option>
+      <option value="10080">7日</option><option value="20160">14日</option>
+      <option value="43200">30日</option>
+    </select>
+  </label>
   <button id="btnRun">実行</button>
   <button id="btnCancel" disabled>キャンセル</button>
   <button id="btnEdit">レイアウト編集</button>
-  <button onclick="location.href='modeledit.html?model='+encodeURIComponent(document.getElementById('model').value)">モデル設定</button>
+  <button id="btnModelEdit">モデル設定</button>
   <button id="btnResults">結果</button>
   <span id="status">待機</span><span id="layNote" style="font-size:10px;color:#8aa" title="run は開始時点のレイアウトを使用します">(レイアウトは run 作成時点)</span>
 </header>
+<div id="runNotice" class="notice-bar" hidden></div>
 <main>
   <div id="canvasWrap"><canvas id="cv"></canvas></div>
   <aside id="side">
@@ -33,13 +44,16 @@
       <span class="lg" style="background:#9e9e9e">IDLE</span>
       <span class="lg" style="background:#4fc3f7">RESERVED</span>
       <span class="lg" style="background:#ff9800">SETUP</span>
-      <span class="lg" style="background:#e53935">DOWN</span>
+      <span class="lg" style="background:#e53935;color:#fff">DOWN</span>
       <span class="lg" style="background:#fdd835">PM</span>
-      <span class="lg" style="background:#fff;border:1px solid #888">AGV空走</span>
-      <span class="lg" style="background:#7e57c2">AGV実走/ロット</span>
+      <span class="lg" style="background:#90a4ae">■ AGV空走/待機</span>
+      <span class="lg" style="background:#7e57c2;color:#fff">■ AGV搬送中</span>
       <span class="lg" style="background:#ffb300">ポート処理中</span>
       <span class="lg" style="background:#4fc3f7">ポート待機</span>
-      <span class="lg" style="background:#ff5252">ホットロット</span>
+      <span class="lg" style="background:#fff;border:1px solid #888">● ロット</span>
+      <span class="lg" style="background:#26a69a;color:#fff">● CLキャリア</span>
+      <span class="lg" style="background:transparent;color:#ffb300;border:2px solid #ffb300">高負荷≥80%</span>
+      <span class="lg" style="background:transparent;color:#ff5252;border:2px solid #ff5252">満杯/故障</span>
     </div>
   </aside>
 </main>
@@ -52,10 +66,13 @@
     <button data-s="100" class="on">x100</button><button data-s="1000">x1000</button>
   </span>
   <span id="clock">0d 00:00</span>
-  <input id="seek" type="range" min="0" max="1000" value="0">
+  <div id="seekWrap">
+    <canvas id="seekTicks" height="9" title="赤=故障(DOWN) / 橙=ストッカー満杯 (クリックで移動)"></canvas>
+    <input id="seek" type="range" min="0" max="1000" value="0">
+  </div>
 </footer>
 <script src="shapes.js?v=20261107c"></script>
-<script src="viewer.js?v=20261111b"></script>
-<script src="layoutedit.js?v=20261111a"></script>
+<script src="viewer.js?v=20261113d"></script>
+<script src="layoutedit.js?v=20261113d"></script>
 </body>
 </html>

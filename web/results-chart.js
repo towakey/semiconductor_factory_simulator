@@ -32,7 +32,10 @@ async function fetchSeries() {
   }
   const p = {run: R.run, metric, scope, step: R.chartStep,
     mode: R.chartMode, ids: R.chartIds.join(",")};
-  const d = await api("results_series", p);
+  let [d, dc] = await Promise.all([
+    api("results_series", p),
+    R.cmpRun ? api("results_series", { ...p, run: R.cmpRun }) : Promise.resolve(null),
+  ]);
   if (!d.ok) {
     R.chartData = {times: [], series: [], unit: "", warnings: []};
     R.chartSeries = [];
@@ -40,8 +43,42 @@ async function fetchSeries() {
     renderLegend(); drawChart();
     return;
   }
-  R.chartData = d;
-  R.chartSeries = d.series || [];
+  if (dc && dc.ok && Math.abs(+dc.step - +d.step) > 1e-6) {
+    const unified = Math.max(+d.step, +dc.step);
+    [d, dc] = await Promise.all([
+      api("results_series", { ...p, step: unified }),
+      api("results_series", { ...p, run: R.cmpRun, step: unified }),
+    ]);
+  }
+  let times = d.times || [];
+  if (dc && dc.ok && (dc.times || []).length > times.length) times = dc.times;
+  const alignVals = (srcTimes, vals) => {
+    if (srcTimes === times) return vals;
+    const mp = new Map();
+    (srcTimes || []).forEach((t, idx) => mp.set(Math.round(t * 1000), vals[idx]));
+    return times.map(t => mp.has(Math.round(t * 1000)) ? mp.get(Math.round(t * 1000)) : null);
+  };
+  const merged = [];
+  const baseSeries = d.series || [];
+  const cmpMap = new Map((dc && dc.ok ? dc.series || [] : []).map(s => [s.id, s]));
+  const shortCmp = R.cmpRun ? R.cmpRun.split("-").pop() : "";
+  baseSeries.forEach((s, idx) => {
+    merged.push({
+      id: s.id, label: s.label,
+      values: alignVals(d.times, s.values || []),
+      colorIdx: idx, dash: R.cmpRun ? [] : CHART_DASH[idx % CHART_DASH.length],
+    });
+    const cs = cmpMap.get(s.id);
+    if (cs) {
+      merged.push({
+        id: "cmp:" + s.id, label: `${s.label} (比較 #${shortCmp})`,
+        values: alignVals(dc.times, cs.values || []),
+        colorIdx: idx, dash: [6, 4],
+      });
+    }
+  });
+  R.chartData = { ...d, times };
+  R.chartSeries = merged;
   for (const s of R.chartSeries)
     if (!(s.id in R.chartVisible)) R.chartVisible[s.id] = true;
   if (+d.step > R.chartStep + 1e-8) {
@@ -54,7 +91,8 @@ async function fetchSeries() {
   } else {
     $("chartHint").textContent = d.warnings && d.warnings.length
       ? d.warnings.join(" ")
-      : "表の行をクリックして系列を追加/削除(最大6)。WIP は各時点の瞬時値。";
+      : "表の行をクリックして系列を追加/削除(最大6)。" +
+        (R.cmpRun ? "実線=現在 run / 破線=比較 run。" : "WIP は各時点の瞬時値。");
   }
   renderLegend(); drawChart();
 }
@@ -68,9 +106,10 @@ function renderLegend() {
   if (!el) return;
   el.innerHTML = (R.chartSeries || []).map((s, i) => {
     const on = R.chartVisible[s.id] !== false;
-    const color = CHART_COLORS[i % CHART_COLORS.length];
-    const dash = CHART_DASH[i % CHART_DASH.length];
-    const style = dash.length ? (i % 2 ? "dashed" : "dotted") : "solid";
+    const ci = s.colorIdx != null ? s.colorIdx : i;
+    const color = CHART_COLORS[ci % CHART_COLORS.length];
+    const dash = s.dash || CHART_DASH[i % CHART_DASH.length];
+    const style = dash.length ? "dashed" : "solid";
     return `<button class="chart-legend ${on ? "" : "off"}" data-id="${esc(s.id)}">` +
       `<span class="chart-swatch" style="color:${color};border-top-style:${style}"></span>` +
       `${esc(s.label)}</button>`;
@@ -152,8 +191,10 @@ function drawChart() {
       ctx.textBaseline = "top"; ctx.fillText(axisTime(t), x, top + ph + 5);
     }
     for (const {s, i} of visible) {
-      ctx.beginPath(); ctx.strokeStyle = CHART_COLORS[i % CHART_COLORS.length];
-      ctx.lineWidth = 2; ctx.setLineDash(CHART_DASH[i % CHART_DASH.length]);
+      const ci = s.colorIdx != null ? s.colorIdx : i;
+      ctx.beginPath(); ctx.strokeStyle = CHART_COLORS[ci % CHART_COLORS.length];
+      ctx.lineWidth = s.id.startsWith("cmp:") ? 1.8 : 2.2;
+      ctx.setLineDash(s.dash || CHART_DASH[i % CHART_DASH.length]);
       let pen = false;
       for (let j = 0; j < times.length; j++) {
         const v = s.values[j];
@@ -177,8 +218,9 @@ function drawChart() {
       for (const {s, i} of visible) {
         const v = s.values[idx];
         if (v == null || !Number.isFinite(+v)) continue;
+        const ci = s.colorIdx != null ? s.colorIdx : i;
         ctx.beginPath(); ctx.arc(x, py(v), 3, 0, Math.PI * 2);
-        ctx.fillStyle = CHART_COLORS[i % CHART_COLORS.length]; ctx.fill();
+        ctx.fillStyle = CHART_COLORS[ci % CHART_COLORS.length]; ctx.fill();
         ctx.strokeStyle = "#fff"; ctx.stroke();
       }
       showChartTooltip(idx);

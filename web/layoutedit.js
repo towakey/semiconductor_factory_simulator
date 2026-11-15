@@ -32,8 +32,13 @@ const lsx = x => LE.panX + x * LE.zoom, lsy = y => LE.panY + y * LE.zoom;
 const snap = v => LE.gridOn ? Math.round(v / LE.grid) * LE.grid : v;
 
 // ---------- 開始/終了 ----------
-async function leEnter() {
+async function leEnter(forceLock) {
   LE.model = $("model").value;
+  if (forceLock) {
+    const fk = await leApi("layout_lock",
+      { model: LE.model, client_id: LE.cid, force: true }, true);
+    if (!fk.ok) { alert("ロック引継ぎ失敗: " + fk.error); return; }
+  }
   const r = await leApi("model_layout", { model: LE.model, client_id: LE.cid });
   if (!r.ok) { alert("model_layout: " + r.error); return; }
   LE.nodes = {}; LE.order = [];
@@ -41,17 +46,35 @@ async function leEnter() {
   LE.world = r.world; LE.rev = r.revision; LE.clStations = r.cl_stations || [];
   LE.struct = r.structure || {}; LE.mrev = r.model_revision || "none";
   LE.structDirty = false; LE.mlock = r.model_lock || {};
+  LE.canEdit = !!r.can_edit;
   LE.readonly = !r.can_edit || (r.lock.locked && !r.lock.mine);
   if (r.can_edit && !r.lock.mine) {
     const lk = await leApi("layout_lock", { model: LE.model, client_id: LE.cid }, true);
-    if (!lk.ok) { LE.readonly = true; alert("他のユーザーが編集中: " + (lk.owner || "?") + (lk.remaining ? "(残り " + lk.remaining + " 秒)" : "")); }
+    if (!lk.ok) {
+      const msg = "他のタブ/ユーザーが編集中です: " + (lk.owner || "?") +
+        (lk.remaining ? " (残り " + lk.remaining + " 秒)" : "") +
+        "\n\nロックを引き継いで編集しますか？\n(キャンセルすると読み取り専用で開きます)";
+      if (confirm(msg)) return leEnter(true);
+      LE.readonly = true;
+    } else {
+      LE.readonly = false;
+    }
   }
+  if (LE.hb) { clearInterval(LE.hb); LE.hb = null; }
   if (r.can_edit && !LE.readonly) {
-    if (LE.hb) clearInterval(LE.hb);
-    LE.hb = setInterval(() => leApi("layout_lock",
-      { model: LE.model, client_id: LE.cid }, true), 60000);   // ハートビート
+    LE.hb = setInterval(async () => {
+      const hr = await leApi("layout_lock",
+        { model: LE.model, client_id: LE.cid }, true);
+      if (!hr.ok && LE.on && !LE.readonly) {
+        LE.readonly = true;
+        if (LE.hb) { clearInterval(LE.hb); LE.hb = null; }
+        leBuildBar();
+        leToast("別タブにロックが引き継がれたため読み取り専用になりました");
+      }
+    }, 60000);
   }
   LE.on = true; V.playing = false;
+  if (typeof updateRunNotice === "function") updateRunNotice();
   LE.sel.clear(); LE.undo = []; LE.redo = []; LE.dirty = false;
   leBuildBar(); leFit();
   if (r.warnings.length) alert("警告:\n" + r.warnings.join("\n"));
@@ -64,7 +87,9 @@ function leExit() {
   const bar = document.getElementById("leBar");
   if (bar) bar.remove();
   document.getElementById("lePanel")?.remove();
+  document.getElementById("leStructPanel")?.remove();
   fit();
+  if (typeof refreshModelsAndNotice === "function") refreshModelsAndNotice();
 }
 $("btnEdit").onclick = () => LE.on ? leExit() : leEnter();
 window.addEventListener("beforeunload", e => {
@@ -84,6 +109,8 @@ function leBuildBar() {
   d.className = "edbar"; d.id = "leBar";
   d.innerHTML =
     `<b>レイアウト編集 ${LE.readonly ? "(読み取り専用)" : ""}</b>` +
+    (LE.readonly && LE.canEdit
+      ? `<button id="leTakeLock" class="btn-warn">ロックを引き継いで編集</button>` : "") +
     `<button id="leUndo">元に戻す</button><button id="leRedo">やり直し</button>` +
     `<label>グリッド <input type="checkbox" id="leGridOn" ${LE.gridOn ? "checked" : ""}>` +
     `<input type="number" id="leGrid" value="${LE.grid}" style="width:50px"></label>` +
@@ -104,6 +131,11 @@ function leBuildBar() {
     `幅<input id="leW" size=5> 高<input id="leH" size=5> ` +
     `警告一覧 <span id="warnList"></span>`;
   document.body.insertBefore(p, document.querySelector("main"));
+  const tl = document.getElementById("leTakeLock");
+  if (tl) tl.onclick = () => {
+    if (!LE.dirty || confirm("未保存の変更を破棄して最新状態を引き継ぎますか？"))
+      leEnter(true);
+  };
   $("leUndo").onclick = leUndo; $("leRedo").onclick = leRedo;
   $("leGridOn").onchange = e => { LE.gridOn = e.target.checked;
     localStorage.le_grid_on = LE.gridOn ? "1" : "0"; };
@@ -704,14 +736,100 @@ function leUpdatePanel() {
   leUpdateWarnings();
   leRenderStructPanel();
 }
+function leGetCell(fn, keyCol, keyVal, col) {
+  const t = LE.struct[fn], r = leStructRow(fn, keyCol, keyVal);
+  if (!t || !r) return "";
+  const ci = t.cols.indexOf(col);
+  return ci >= 0 ? r[ci] : "";
+}
+function leSetCell(fn, keyCol, keyVal, col, val) {
+  const t = LE.struct[fn], r = leStructRow(fn, keyCol, keyVal);
+  if (!t || !r) return;
+  const ci = t.cols.indexOf(col);
+  if (ci >= 0) r[ci] = String(val);
+}
+function leSelPropsHtml() {
+  if (LE.sel.size !== 1) return "";
+  const k = [...LE.sel][0], n = LE.nodes[k];
+  if (!n || n.node_type.endsWith("_point")) return "";
+  const dis = LE.readonly ? "disabled" : "";
+  const areas = (LE.struct["areas.csv"]?.rows || []).map(r => r[0]);
+  const tgs = (LE.struct["tool_groups.csv"]?.rows || []).map(r => r[0]);
+  const selOpt = (list, cur) => (list.includes(cur) ? list : [cur, ...list])
+    .filter(Boolean).map(v =>
+      `<option value="${esc(v)}"${v === cur ? " selected" : ""}>${esc(v)}</option>`).join("");
+  if (n.node_type === "equip") {
+    const id = n.node_id;
+    const g = c => esc(leGetCell("equipments.csv", "equip_id", id, c));
+    return `<h3>設備パラメータ: ${esc(id)}</h3><div class="le-props">` +
+      `<span>グループ</span><select data-p="equip:tool_group" ${dis}>${selOpt(tgs, leGetCell("equipments.csv", "equip_id", id, "tool_group"))}</select>` +
+      `<span>所属エリア</span><select data-p="equip:area" ${dis}>${selOpt(areas, leGetCell("equipments.csv", "equip_id", id, "area"))}</select>` +
+      `<span>同時処理数</span><input type="number" min="1" data-p="equip:capacity" value="${g("capacity")}" ${dis}>` +
+      `<span>ポート数</span><input type="number" min="1" placeholder="空=同時処理数" data-p="equip:ports" value="${g("ports")}" ${dis}>` +
+      `<span>AGV片道(分)</span><input type="number" min="0" step="any" data-p="equip:agv_time" value="${g("agv_time")}" ${dis}>` +
+      `<span>MTBF(分)</span><input type="number" min="0" step="any" data-p="equip:mtbf" value="${g("mtbf")}" ${dis}>` +
+      `<span>MTTR(分)</span><input type="number" min="0" step="any" data-p="equip:mttr" value="${g("mttr")}" ${dis}>` +
+      `</div>`;
+  }
+  if (n.node_type === "stocker") {
+    const id = n.node_id;
+    const g = c => esc(leGetCell("stockers.csv", "stocker_id", id, c));
+    return `<h3>ストッカー設定: ${esc(id)}</h3><div class="le-props">` +
+      `<span>所属エリア</span><select data-p="stocker:area" ${dis}>${selOpt(areas, leGetCell("stockers.csv", "stocker_id", id, "area"))}</select>` +
+      `<span>容量(ロット)</span><input type="number" min="1" data-p="stocker:capacity" value="${g("capacity")}" ${dis}>` +
+      `<span>入庫ポート</span><input type="number" min="1" data-p="stocker:in_ports" value="${g("in_ports")}" ${dis}>` +
+      `<span>出庫ポート</span><input type="number" min="1" data-p="stocker:out_ports" value="${g("out_ports")}" ${dis}>` +
+      `<span>ポート時間(分)</span><input type="number" min="0" step="any" data-p="stocker:port_time" value="${g("port_time")}" ${dis}>` +
+      `</div>`;
+  }
+  if (n.node_type === "area") {
+    const id = n.node_id;
+    const g = c => esc(leGetCell("areas.csv", "area", id, c));
+    const rh = leGetCell("areas.csv", "area", id, "agv_return_home");
+    return `<h3>エリア設定: ${esc(id)}</h3><div class="le-props">` +
+      `<span>AGV台数</span><input type="number" min="0" data-p="area:agv_count" value="${g("agv_count")}" ${dis}>` +
+      `<span>積込み(分)</span><input type="number" min="0" step="any" data-p="area:agv_load_time" value="${g("agv_load_time")}" ${dis}>` +
+      `<span>荷下ろし(分)</span><input type="number" min="0" step="any" data-p="area:agv_unload_time" value="${g("agv_unload_time")}" ${dis}>` +
+      `<span>AGV帰還</span><select data-p="area:agv_return_home" ${dis}>` +
+      `<option value=""${rh === "" ? " selected" : ""}>既定(帰還)</option>` +
+      `<option value="1"${rh === "1" ? " selected" : ""}>1: 帰還する</option>` +
+      `<option value="0"${rh === "0" ? " selected" : ""}>0: その場待機</option></select>` +
+      `</div>`;
+  }
+  return "";
+}
+function leApplyProp(spec, val) {
+  if (LE.readonly || LE.sel.size !== 1) return;
+  const k = [...LE.sel][0], n = LE.nodes[k];
+  if (!n) return;
+  const [kind, col] = spec.split(":");
+  const [fn, keyCol] = kind === "equip" ? ["equipments.csv", "equip_id"]
+    : kind === "stocker" ? ["stockers.csv", "stocker_id"]
+    : ["areas.csv", "area"];
+  const before = leStructSnap();
+  leSetCell(fn, keyCol, n.node_id, col, val);
+  if ((kind === "equip" || kind === "stocker") && col === "area")
+    n.area = val;
+  if (kind === "equip" && col === "tool_group") {
+    n.tool_group = val;
+    const sh = leGetCell("tool_groups.csv", "tool_group", val, "shape");
+    if (sh) n.shape = sh;
+  }
+  const after = leStructSnap();
+  after.sel = [k];
+  LE.undo.push([{ op: "fullsnap", before, after }]);
+  LE.redo = []; LE.dirty = true; LE.structDirty = true;
+  leUpdateWarnings();
+}
 function leRenderStructPanel() {
   let el = document.getElementById("leStructPanel");
   if (!el) {
     el = document.createElement("div");
     el.id = "leStructPanel";
-    document.getElementById("side").appendChild(el);
+    const side = document.getElementById("side");
+    side.insertBefore(el, side.firstChild);
   }
-  let h = "<h3>CL 駅順</h3>";
+  let h = leSelPropsHtml() + "<h3>CL 駅順</h3>";
   const t = LE.struct["cleanliner.csv"];
   if (t) {
     const si = t.cols.indexOf("stocker_id"), ti = t.cols.indexOf("time_to_next");
@@ -724,6 +842,8 @@ function leRenderStructPanel() {
     ).join("");
   }
   el.innerHTML = h;
+  el.querySelectorAll("[data-p]").forEach(inp =>
+    inp.onchange = () => leApplyProp(inp.dataset.p, inp.value));
   el.querySelectorAll("input[data-i]").forEach(inp =>
     inp.onchange = () => leClSetTtn(+inp.dataset.i, inp.value));
   el.querySelectorAll("button[data-mu]").forEach(b =>
@@ -793,7 +913,10 @@ async function leSave() {
   const r = await leApi("layout_save", body, true);
   if (!r.ok) {
     if (r.error === "revision" && confirm("他の人が保存しました。再読込しますか?")) leEnter();
-    else alert("保存失敗: " + r.error);
+    else if (r.error === "locked" || r.error === "model_locked" || r.error === "no_lock") {
+      LE.readonly = true; leBuildBar();
+      alert("ロックが他タブに引き継がれているため保存できません。必要なら「ロックを引き継いで編集」から再度開き直してください。");
+    } else alert("保存失敗: " + r.error);
     return;
   }
   LE.rev = r.revision;

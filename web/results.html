@@ -4,15 +4,18 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>シミュレーション結果</title>
-<link rel="stylesheet" href="results.css?v=20261103h">
+<link rel="stylesheet" href="results.css?v=20261113c">
 </head>
 <body>
 <header>
   <strong>シミュレーション結果</strong>
   <label>run <select id="run"></select></label>
+  <button id="runLabel" title="選択中 run にメモを設定">メモ</button>
+  <button id="runDel" title="選択中 run を削除">削除</button>
+  <label>比較 <select id="cmpRun"><option value="">なし</option></select></label>
   <button id="refresh">更新</button>
   <span id="status">-</span>
-  <a id="viewer" href="index.html">ビューアーへ戻る</a>
+  <a id="viewer" href="index.html">この時点をビューアーで見る</a>
 </header>
 <section class="controls">
   <div class="time-controls">
@@ -92,7 +95,7 @@
     <table id="table"><thead></thead><tbody></tbody></table>
   </section>
 </main>
-<script src="results-chart.js?v=20261103h"></script>
-<script src="results.js?v=20261103h"></script>
+<script src="results-chart.js?v=20261113c"></script>
+<script src="results.js?v=20261113c"></script>
 </body>
 </html>

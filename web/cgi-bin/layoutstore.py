@@ -60,13 +60,16 @@ def lock_status(model_dir, client_id, now=None):
             "remaining": int(exp - now)}
 
 
-def acquire_lock(model_dir, client_id, owner, now=None):
-    """O_EXCL でロック取得。自分のロックなら期限を更新。
+def acquire_lock(model_dir, client_id, owner, now=None, force=False):
+    """O_EXCL でロック取得。自分のロックなら期限を更新。force=True なら強制引継ぎ。
     戻り値 (True, {}) or (False, {owner, remaining})。
     shortcut: 期限切れロックの置換は O_EXCL 非競合前提で、
     競合が起き得るのはごく短い窓のみ(必要なら flock 等に格上げ)。"""
     now = time.time() if now is None else now
     p = _paths(model_dir)["lock"]
+    if force:
+        _write_lock(p, client_id, owner, now)
+        return True, {}
     st = lock_status(model_dir, client_id, now)
     if st["mine"]:
         _write_lock(p, client_id, owner, now)
@@ -105,8 +108,10 @@ def acquire_lock(model_dir, client_id, owner, now=None):
 def _write_lock(path, client_id, owner, now):
     body = json.dumps({"owner": owner or "anon", "client_id": client_id,
                        "expires": now + LOCK_TTL})
-    with open(path, "w", encoding="utf-8") as f:
+    tmp = path + ".tmp.%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as f:
         f.write(body)
+    os.replace(tmp, path)
 
 
 def release_lock(model_dir, client_id):
