@@ -270,3 +270,96 @@ class ReturnHomeTest(unittest.TestCase):
         self.assertIsNotNone(sim.lots["L2"].complete_time)
         self.assertEqual(sim.fleets["A1"].agvs[0].pos, "S1")
         shutil.rmtree(d, ignore_errors=True)
+
+
+class AgvDualLoadTest(unittest.TestCase):
+    """AGV 1台・最大2個積み: 巡回配達・装置での入れ替え回収・巡回回収・時間恒等式。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _base_sim_csv(self, duration=300):
+        return ("key,value\nduration,%d\nwarmup,0\nseed,1\n"
+                "dispatch_rule,FIFO\nrelease_mode,schedule\n"
+                "lots_per_day,0\nrelease_control,fixed\nwip_limit,0\n"
+                "release_stocker,S1\narea_select,LEAST_LOADED\n"
+                "agv_out_first,1\ncl_carriers,1\ncl_slots,1\n"
+                "cl_load_time,1\ncl_unload_time,1\n"
+                "failure_policy,resume\n" % duration)
+
+    def test_two_lot_multi_equip_delivery_and_tour_pickup(self):
+        """ストッカーで2個積んで EQ1→EQ2 へ巡回配達し、完了後も EQ1→EQ2 を巡回回収して2個同時帰還する。"""
+        from fabsim.dbwriter import DBWriter
+        write_model(self.dir, **{
+            "sim.csv": self._base_sim_csv(200),
+            "areas.csv": "area,agv_count,agv_capacity,agv_load_time,agv_unload_time\nA1,1,2,1,1\n",
+            "tool_groups.csv": "tool_group,dispatch_rule\nTG1,\nTG2,\nTG3,\n",
+            "equipments.csv": (
+                "equip_id,tool_group,area,agv_time,capacity\n"
+                "EQ1,TG1,A1,3,1\nEQ2,TG2,A1,4,1\nEQ3,TG3,A1,2,2\n"),
+            "recipes.csv": (
+                "recipe,tool_group,process_time,time_unit,dist\n"
+                "R1,TG1,20,lot,fixed\nR2,TG2,12,lot,fixed\nR3,TG3,5,lot,fixed\n"),
+            "products.csv": "product,ratio,priority,due_factor,wafers\nP1,1,0,4,25\nP2,1,0,4,25\n",
+            "routes.csv": (
+                "product,seq,recipe,step_name\n"
+                "P1,10,R1,s1\nP1,20,R3,s2\n"
+                "P2,10,R2,s1\nP2,20,R3,s2\n"),
+            "release.csv": "lot_id,product,release_time\nL1,P1,0\nL2,P2,0\n",
+        })
+        m, errors, _ = config.load_model(self.dir)
+        self.assertEqual(errors, [])
+        dbp = tempfile.mktemp(suffix=".db", dir=self.dir)
+        db = DBWriter(dbp)
+        db.open()
+        sim = Simulator(m, db=db)
+        sim.run()
+        db.finish(sim.stats.summary(sim))
+        # 配達: S1でL1(0→1),L2(1→2)積込 → EQ1走行(2→5)+L1荷下(5→6) → EQ2走行(6→13)+L2荷下(13→14)
+        self.assertAlmostEqual(sim.lots["L1"].history[0][5], 6.0, places=6)
+        self.assertAlmostEqual(sim.lots["L2"].history[0][5], 14.0, places=6)
+        # 両方 t=26 に step1 完了 → EQ1(26→29,積29→30) → EQ2巡回(30→37,積37→38) → S1へ2個積み帰還(38→42)
+        import sqlite3
+        c = sqlite3.connect(dbp)
+        dual_moves = c.execute(
+            "SELECT from_node, to_node, lot_id FROM agv_moves WHERE lot_id LIKE '%,%'"
+        ).fetchall()
+        c.close()
+        self.assertIn(("S1", "EQ1", "L1,L2"), dual_moves)
+        self.assertIn(("EQ2", "S1", "L1,L2"), dual_moves)
+        # 搬送時間内訳の恒等式チェック
+        for lid in ("L1", "L2"):
+            lot = sim.lots[lid]
+            self.assertIsNotNone(lot.complete_time)
+            dwell = lot.complete_time - lot.release_time - lot.t_proc_sum - lot.t_setup_sum
+            self.assertAlmostEqual(lot.transport_total(), dwell, places=5)
+
+    def test_swap_pickup_at_equip(self):
+        """2ポート設備へ新ロットを届けた直後、その設備で完了待ちのロットを入れ替え回収して帰る。"""
+        write_model(self.dir, **{
+            "sim.csv": self._base_sim_csv(200),
+            "areas.csv": "area,agv_count,agv_capacity,agv_load_time,agv_unload_time\nA1,1,2,1,1\n",
+            "equipments.csv": "equip_id,tool_group,area,agv_time,capacity,ports\nEQ1,TG1,A1,5,1,2\n",
+            "recipes.csv": "recipe,tool_group,process_time,time_unit,dist\nR1,TG1,10,lot,fixed\n",
+            "routes.csv": "product,seq,recipe,step_name\nP,10,R1,s1\nP,20,R1,s2\n",
+            "release.csv": "lot_id,product,release_time\nL1,P,0\nL2,P,11\n",
+        })
+        m, errors, _ = config.load_model(self.dir)
+        self.assertEqual(errors, [])
+        sim = Simulator(m)
+        sim.run()
+        # L1: 0→7到着, [7,17] step1完了。AGVは7→12でS1帰還後、L2を12→13積込・13→18走行・18→19荷下。
+        # 直後 t=19 に EQ1 上で L1(out) を入れ替え積込(19→20)・20→25走行・25→26 S1格納!
+        self.assertAlmostEqual(sim.lots["L2"].history[0][5], 19.0, places=6)
+        for lid in ("L1", "L2"):
+            lot = sim.lots[lid]
+            self.assertIsNotNone(lot.complete_time)
+            dwell = lot.complete_time - lot.release_time - lot.t_proc_sum - lot.t_setup_sum
+            self.assertAlmostEqual(lot.transport_total(), dwell, places=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

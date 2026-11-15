@@ -391,8 +391,9 @@ class Simulator(object):
 
     def _reserve(self, e, lots, now):
         fleet = self.fleets[e.area]
-        self._set_state(e, "RESERVED", now,
-                        lot_id=",".join(l.lot_id for l in lots))
+        if e.state == "IDLE":
+            self._set_state(e, "RESERVED", now,
+                            lot_id=",".join(l.lot_id for l in lots))
         e.expected_lots += list(lots)     # ポート占有を加算(既定でも既に空)
         for lot in lots:
             lot.t_stocker_wait += now - lot.queue_in
@@ -421,12 +422,116 @@ class Simulator(object):
 
     # ------------------------------------------------------------ AGV
     def _agv_start_task(self, agv, task, now):
+        """task.from_node へ走行(空走または車上ロット積載のまま巡回)して向かう。"""
         fleet = self.fleets[agv.area]
-        agv.state = "MOVING_EMPTY"
+        agv.task = task
+        task.agv = agv
         task.depart_empty = now
         d = fleet.dist(agv.pos, task.from_node, self.equip_agv_time)
-        agv.empty_time += d
+        if agv.onboard:
+            agv.state = "CARRYING"
+            agv.loaded_time += d
+        else:
+            agv.state = "MOVING_EMPTY"
+            agv.empty_time += d
         self.schedule(now + d, ev.AgvLeg(fleet, task, "at_from"))
+
+    def _agv_begin_load_here(self, fleet, agv, task, now):
+        """現在地(agv.pos == task.from_node)で 1 ロット積込みを開始する。"""
+        agv.task = task
+        task.agv = agv
+        lot = task.lot
+        if lot is not None:
+            lot.t_agv_wait += now - task.request_time
+        task.arrive_from = now
+        agv.wait_sum += now - task.request_time
+        agv.wait_n += 1
+        if task.from_node == fleet.stocker_id:
+            st = self.stockers[task.from_node]
+            start, wait = st.request_port("out", now)
+            lot.t_port_wait += wait
+            task.port_wait_acc += wait
+            task.load_start = start
+        else:
+            task.load_start = now
+        task.depart_from = task.load_start + fleet.load_time
+        self.schedule(task.depart_from, ev.AgvLeg(fleet, task, "loaded"))
+
+    def _agv_begin_unload_here(self, fleet, agv, task, now):
+        """現在地(agv.pos == task.to_node)で車上の 1 ロット荷下ろしを開始する。"""
+        agv.task = task
+        task.agv = agv
+        task.arrive_to = now
+        agv.state = "CARRYING"
+        lot = task.lot
+        if task.to_node == fleet.stocker_id:
+            st = self.stockers[task.to_node]
+            if st.is_full():
+                st.rejects += 1
+                st.pending_in.append(("agv", fleet, task))
+                return
+            ustart, uwait = st.request_port("in", now)
+            lot.t_port_wait += uwait
+            task.port_wait_acc += uwait
+            st.inbound_reserved += 1
+            task.unload_start = ustart
+        else:
+            task.unload_start = now
+        self.schedule(task.unload_start + fleet.unload_time,
+                      ev.AgvLeg(fleet, task, "unloaded"))
+
+    def _agv_move_to_target(self, fleet, agv, task, now):
+        """車上タスク task の目的地 task.to_node へ LOADED 走行する。"""
+        agv.task = task
+        agv.state = "CARRYING"
+        task.leg_depart = now
+        d = fleet.dist(agv.pos, task.to_node, self.equip_agv_time)
+        agv.loaded_time += d
+        task.arrive_to = now + d
+        self.schedule(task.arrive_to, ev.AgvLeg(fleet, task, "at_to"))
+
+    def _agv_next(self, fleet, agv, now):
+        """積込み/荷下ろし直後の次行動決定(同拠点荷下ろし→同拠点積込み/入替→巡回移動→待機/帰還)。"""
+        # 1. 現在地で下ろせる車上ロットがあれば続けて下ろす
+        for t in agv.onboard:
+            if t.to_node == agv.pos:
+                self._agv_begin_unload_here(fleet, agv, t, now)
+                return
+        # 2. 空き枠があり現在地から積める待ちタスクがあればその場で積む(相乗り・装置での入れ替え回収)
+        if len(agv.onboard) < agv.capacity:
+            nxt = fleet.pop_at(agv.pos)
+            if nxt is not None:
+                agv.state = "CARRYING" if agv.onboard else "MOVING_EMPTY"
+                self._agv_begin_load_here(fleet, agv, nxt, now)
+                return
+        # 3. 車上にロットがあれば次の目的地へ
+        if agv.onboard:
+            ins = [t for t in agv.onboard if t.kind == "in"]
+            if ins:
+                # 設備への配達を優先(ストッカー満杯待ちによる配達巻き添え防止)
+                target = min(ins, key=lambda t: (
+                    fleet.dist(agv.pos, t.to_node, self.equip_agv_time),
+                    t.seq))
+                self._agv_move_to_target(fleet, agv, target, now)
+                return
+            # 車上は out(ストッカー行き)のみ: 空き枠があり他設備にも out があれば巡回回収
+            if len(agv.onboard) < agv.capacity:
+                more = fleet.pop_nearest_out(agv.pos, self.equip_agv_time)
+                if more is not None:
+                    self._agv_start_task(agv, more, now)
+                    return
+            self._agv_move_to_target(fleet, agv, agv.onboard[0], now)
+            return
+        # 4. 車上が空: 新規割当、無ければ帰還設定に応じてストッカーへ戻る
+        agv.task = None
+        agv.state = "IDLE"
+        fleet.try_assign(self, now)
+        if agv.state == "IDLE" and fleet.return_home and \
+                agv.pos != fleet.stocker_id:
+            self._task_seq += 1
+            rt = AgvTask(None, "return", fleet.stocker_id,
+                         fleet.stocker_id, now, self._task_seq)
+            self._agv_start_task(agv, rt, now)
 
     def _on_agv_leg(self, event):
         task = event.task
@@ -435,71 +540,50 @@ class Simulator(object):
         lot = task.lot
         now = self.now
         if event.phase == "at_from":
-            if lot is not None:
-                lot.t_agv_wait += now - task.request_time
-            task.arrive_from = now
-            agv.wait_sum += now - task.request_time
-            agv.wait_n += 1
             if self.db is not None:
+                phase = "LOADED" if agv.onboard else "EMPTY"
+                lots_s = (",".join(t.lot.lot_id for t in agv.onboard)
+                          if agv.onboard else None)
                 self.db.add("agv_moves",
-                            (agv.agv_id, fleet.area, "EMPTY", agv.pos,
-                             task.from_node, None,
+                            (agv.agv_id, fleet.area, phase, agv.pos,
+                             task.from_node, lots_s,
                              round(task.depart_empty, 6), round(now, 6)))
             agv.pos = task.from_node
             if task.kind == "return":         # ストッカー帰還タスク終了
+                agv.wait_sum += now - task.request_time
+                agv.wait_n += 1
                 agv.task = None
                 agv.state = "IDLE"
                 fleet.try_assign(self, now)
                 return
-            if task.from_node == fleet.stocker_id:
-                st = self.stockers[task.from_node]
-                start, wait = st.request_port("out", now)
-                lot.t_port_wait += wait
-                task.load_start = start
-            else:
-                task.load_start = now
-            task.depart_from = task.load_start + fleet.load_time
-            self.schedule(task.depart_from,
-                          ev.AgvLeg(fleet, task, "loaded"))
+            self._agv_begin_load_here(fleet, agv, task, now)
         elif event.phase == "loaded":
-            lot.t_agv_move += task.depart_from - task.load_start
             if task.from_node == fleet.stocker_id:
                 st = self.stockers[task.from_node]
                 self._stocker_remove(st, lot.lot_id, now)
+            if task not in agv.onboard:
+                agv.onboard.append(task)
             agv.state = "CARRYING"
-            d = fleet.dist(task.from_node, task.to_node, self.equip_agv_time)
-            agv.loaded_time += d
-            task.arrive_to = now + d
-            self.schedule(task.arrive_to, ev.AgvLeg(fleet, task, "at_to"))
+            self._agv_next(fleet, agv, now)
         elif event.phase == "at_to":
-            lot.t_agv_move += now - task.depart_from
+            if task not in agv.onboard:       # 単体テストからの直接呼出し互換
+                agv.onboard.append(task)
+            t0 = task.leg_depart if task.leg_depart else task.depart_from
             if self.db is not None:
+                lots_s = ",".join(t.lot.lot_id for t in agv.onboard)
                 self.db.add("agv_moves",
                             (agv.agv_id, fleet.area, "LOADED",
-                             task.from_node, task.to_node, lot.lot_id,
-                             round(task.depart_from, 6), round(now, 6)))
+                             agv.pos, task.to_node, lots_s,
+                             round(t0, 6), round(now, 6)))
             agv.pos = task.to_node
-            if task.to_node == fleet.stocker_id:
-                st = self.stockers[task.to_node]
-                if st.is_full():
-                    st.rejects += 1
-                    st.pending_in.append(("agv", fleet, task))
-                    return
-                ustart, uwait = st.request_port("in", now)
-                lot.t_port_wait += uwait
-                st.inbound_reserved += 1
-                task.unload_start = ustart
-            else:
-                task.unload_start = now
-            self.schedule(task.unload_start + fleet.unload_time,
-                          ev.AgvLeg(fleet, task, "unloaded"))
+            self._agv_begin_unload_here(fleet, agv, task, now)
         elif event.phase == "unloaded":
-            lot.t_agv_move += now - task.unload_start
+            lot.t_agv_move += (now - task.arrive_from) - task.port_wait_acc
             if task.to_node == fleet.stocker_id:
                 st = self.stockers[task.to_node]
                 st.inbound_reserved -= 1
-            agv.task = None
-            agv.state = "IDLE"
+            if task in agv.onboard:
+                agv.onboard.remove(task)
             agv.tasks += 1
             if task.kind == "in":
                 e = self.model.equipments[task.to_node]
@@ -507,15 +591,9 @@ class Simulator(object):
             else:
                 st = self.stockers[task.to_node]
                 self._lot_stored(lot, st, now)
-            fleet.try_assign(self, now)
-            # 待ちタスクが無ければストッカーへ空走で戻る(agv_return_home=1)
-            if agv.state == "IDLE" and fleet.return_home and                     agv.pos != fleet.stocker_id:
-                self._task_seq += 1
-                rt = AgvTask(None, "return", fleet.stocker_id,
-                             fleet.stocker_id, now, self._task_seq)
-                rt.agv = agv
-                agv.task = rt
-                self._agv_start_task(agv, rt, now)
+            # _lot_at_equip / _lot_stored 内で新規 AgvRequest が発生しても
+            # この AGV はまだ IDLE ではないため二重割当せず、ここで次行動を決める
+            self._agv_next(fleet, agv, now)
 
     def _stocker_remove(self, st, lot_id, now):
         st.remove(lot_id, now)
@@ -530,7 +608,9 @@ class Simulator(object):
             if item[0] == "agv":
                 _, fleet, task = item
                 ustart, uwait = st.request_port("in", now)
-                task.lot.t_port_wait += uwait
+                wait_total = ustart - task.arrive_to
+                task.lot.t_port_wait += wait_total
+                task.port_wait_acc += wait_total
                 st.inbound_reserved += 1
                 task.unload_start = ustart
                 self.schedule(ustart + fleet.unload_time,
@@ -637,7 +717,11 @@ class Simulator(object):
                 self.db.equip_port_close(e.equip_id, lot.lot_id, now)
         if not math.isinf(e.fail_remaining):
             e.fail_remaining -= now - e.busy_since
-        self._set_state(e, "IDLE", now)
+        if e.expected_lots and not e.port_queue:
+            self._set_state(e, "RESERVED", now,
+                            lot_id=",".join(l.lot_id for l in e.expected_lots))
+        else:
+            self._set_state(e, "IDLE", now)
         self._emit("ProcessEnd", e.equip_id,
                    ",".join(l.lot_id for l in lots), recipe)
         fleet = self.fleets[e.area]

@@ -140,6 +140,7 @@ class Area:
     agv_load_time: float = 0.0
     agv_unload_time: float = 0.0
     agv_return_home: int = 1
+    agv_capacity: int = 2
 
 
 @dataclass

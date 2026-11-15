@@ -788,6 +788,7 @@ function leSelPropsHtml() {
     const rh = leGetCell("areas.csv", "area", id, "agv_return_home");
     return `<h3>エリア設定: ${esc(id)}</h3><div class="le-props">` +
       `<span>AGV台数</span><input type="number" min="0" data-p="area:agv_count" value="${g("agv_count")}" ${dis}>` +
+      `<span>最大積載</span><input type="number" min="1" placeholder="既定=2" data-p="area:agv_capacity" value="${g("agv_capacity")}" ${dis}>` +
       `<span>積込み(分)</span><input type="number" min="0" step="any" data-p="area:agv_load_time" value="${g("agv_load_time")}" ${dis}>` +
       `<span>荷下ろし(分)</span><input type="number" min="0" step="any" data-p="area:agv_unload_time" value="${g("agv_unload_time")}" ${dis}>` +
       `<span>AGV帰還</span><select data-p="area:agv_return_home" ${dis}>` +
@@ -1054,6 +1055,7 @@ function leAddArea() {
     const ar = ac.map(c => "");
     ar[ac.indexOf("area")] = id;
     ar[ac.indexOf("agv_count")] = "1";
+    if (ac.indexOf("agv_capacity") >= 0) ar[ac.indexOf("agv_capacity")] = "2";
     LE.struct["areas.csv"].rows.push(ar);
     const sc = LE.struct["stockers.csv"].cols;
     const proto = LE.struct["stockers.csv"].rows[0];

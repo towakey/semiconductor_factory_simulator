@@ -47,8 +47,8 @@ SCHEMA = {
     "release.csv": (["lot_id", "product", "release_time"],
                     ["lot_id", "product", "release_time", "priority", "due_date"]),
     "areas.csv": (["area", "agv_count"],
-                  ["area", "agv_count", "agv_load_time", "agv_unload_time",
-                   "agv_return_home"]),
+                  ["area", "agv_count", "agv_capacity", "agv_load_time",
+                   "agv_unload_time", "agv_return_home"]),
     "stockers.csv": (["stocker_id", "area", "capacity"],
                      ["stocker_id", "area", "capacity", "in_ports", "out_ports", "port_time"]),
     "cleanliner.csv": (["seq", "stocker_id", "time_to_next"],
@@ -76,6 +76,7 @@ CSV_SPECS = {
     "areas.csv": [
         ("area", 1, "str", None, "", "エリアID"),
         ("agv_count", 1, "int", None, 1, "AGV台数(台)"),
+        ("agv_capacity", 0, "int", None, 2, "AGV最大積載(ロット)"),
         ("agv_load_time", 0, "float", None, 2, "AGV積込み時間(分)"),
         ("agv_unload_time", 0, "float", None, 2, "AGV荷下ろし時間(分)"),
         ("agv_return_home", 0, "int", None, 1, "AGV帰還(1=する/0=しない)"),
@@ -458,11 +459,15 @@ def load_model(config_dir):
             errors.append(_err("areas.csv", lineno, "agv_return_home",
                                "0/1 が必要です", rh))
             rh = 1
+        acap_raw = _num(row, "agv_capacity", "areas.csv", errors, 2,
+                        integer=True, positive=True)
+        acap = 2 if acap_raw is None or acap_raw < 1 else int(acap_raw)
         a = Area(name=row.get("area", ""),
                  agv_count=int(_num(row, "agv_count", "areas.csv", errors, 0, integer=True) or 0),
                  agv_load_time=_num(row, "agv_load_time", "areas.csv", errors, 0.0) or 0.0,
                  agv_unload_time=_num(row, "agv_unload_time", "areas.csv", errors, 0.0) or 0.0,
-                 agv_return_home=int(rh))
+                 agv_return_home=int(rh),
+                 agv_capacity=acap)
         m.areas[a.name] = a
         area_lines[a.name] = lineno
         if a.agv_count == 0:

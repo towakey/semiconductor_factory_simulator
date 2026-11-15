@@ -445,9 +445,8 @@ function clPoly(sid) {           // 駅 i → 駅 i+1 の折れ線
 }
 function agvPoly(eid) {          // ストッカー→設備 方向の折れ線
   const eq = nodePos[eid];
-  const st = V.lay.stockers.find(s => s.stocker_id ===
-    (V.lay.equipments.find(e => e.equip_id === eid) || {}).area ||
-    (nodePos[eid] || {}).area);
+  const eqInfo = V.lay.equipments.find(e => e.equip_id === eid);
+  const st = eqInfo && V.lay.stockers.find(s => s.area === eqInfo.area);
   const sN = nodePos[st ? st.stocker_id : ""];
   if (!eq || !sN) return null;
   const pts = ((V._agvPts || {})[eid] || []).map(p => ({x: p.x, y: p.y}));
@@ -469,7 +468,7 @@ function interpPos(am, t) {
   const k = Math.min(1, Math.max(0, (t - am[6]) / (am[7] - am[6] || 1)));
   const fIsEq = V.lay.equipments.some(e => e.equip_id === am[3]);
   const gIsEq = V.lay.equipments.some(e => e.equip_id === am[4]);
-  // 片方が設備・片方がストッカーのときだけ折れ線適用
+  // 片方が設備・片方がストッカー、または設備→設備(ハブ経由巡回)の折れ線補間
   if (fIsEq !== gIsEq) {
     const eid = fIsEq ? am[3] : am[4];
     let poly = agvPoly(eid);           // ストッカー→設備
@@ -477,6 +476,10 @@ function interpPos(am, t) {
       if (fIsEq) poly = [...poly].reverse();
       return polyPoint(poly, k);
     }
+  } else if (fIsEq && gIsEq && am[3] !== am[4]) {
+    const p1 = agvPoly(am[3]), p2 = agvPoly(am[4]);
+    if (p1 && p2)
+      return polyPoint([...[...p1].reverse(), ...p2.slice(1)], k);
   }
   return { x: f.x + f.w / 2 + (g.x + g.w / 2 - f.x - f.w / 2) * k,
            y: f.y + f.h / 2 + (g.y + g.h / 2 - f.y - f.h / 2) * k };
@@ -650,15 +653,22 @@ function draw() {
       }
     }
     const carrying = mv && mv[2] !== "EMPTY";
+    const lotsOn = (carrying && mv[5]) ? String(mv[5]).split(",").filter(Boolean) : [];
+    const bw = lotsOn.length >= 2 ? 13 : 10;
     ctx.fillStyle = carrying ? "#7e57c2" : "#90a4ae";   // 紫/灰青
-    ctx.fillRect(ax - 5, ay - 5, 10, 10);               // 四角(ロットと区別)
-    ctx.strokeStyle = "#263238"; ctx.strokeRect(ax - 5, ay - 5, 10, 10);
-    if (carrying && mv[5]) {                            // 積載ロット=白●
+    ctx.fillRect(ax - bw / 2, ay - 5, bw, 10);          // 四角(ロットと区別)
+    ctx.strokeStyle = "#263238"; ctx.strokeRect(ax - bw / 2, ay - 5, bw, 10);
+    if (lotsOn.length >= 2) {                           // 2個積み=白●2個
+      for (const dx of [-3, 3]) {
+        ctx.beginPath(); ctx.arc(ax + dx, ay, 2.1, 0, 7);
+        ctx.fillStyle = "#fff"; ctx.fill();
+      }
+    } else if (lotsOn.length === 1) {                   // 1個積み=白●1個
       ctx.beginPath(); ctx.arc(ax, ay, 2.5, 0, 7);
       ctx.fillStyle = "#fff"; ctx.fill();
     }
     if (mv && mv[5]) { ctx.fillStyle = "#ffd"; ctx.font = "8px sans-serif";
-      ctx.fillText(mv[5], ax + 6, ay - 6); }
+      ctx.fillText(mv[5], ax + bw / 2 + 2, ay - 6); }
   });
   // CL キャリア(ロット積載中のみ表示)
   const cl = V.lay.cl;

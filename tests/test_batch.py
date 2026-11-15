@@ -82,16 +82,19 @@ L3,P,0,0,
 L4,P,0,0,
 """, 400)
         # 4ロットとも t=0 に同じ設備へ予約され、全員到着後に処理開始。
-        # AGV1台が4往復: 到着は 7, 19, 31, 43 (2往復目以降は空走5が加わる)。
+        # AGV1台(最大2個積み)が2往復:
+        #   1往復目: 積込2(0→2) + 走行5(2→7) + 荷下2(7→9)
+        #   空走帰還: 5(9→14)
+        #   2往復目: 積込2(14→16) + 走行5(16→21) + 荷下2(21→23)
         starts = [sim.lots["L%d" % i].history[0][5] for i in range(1, 5)]
         ends = [sim.lots["L%d" % i].history[0][6] for i in range(1, 5)]
         equips = [sim.lots["L%d" % i].history[0][3] for i in range(1, 5)]
         self.assertEqual(set(equips), {"EQ1"})
         self.assertEqual(len(set(starts)), 1)     # 全員同時に開始
         self.assertEqual(len(set(ends)), 1)       # 全員同時に終了
-        # 最後のロット到着 = 43 → 処理 [43, 283]
-        self.assertAlmostEqual(starts[0], 43.0, places=6)
-        self.assertAlmostEqual(ends[0], 283.0, places=6)
+        # 最後のロット到着 = 23 → 処理 [23, 263]
+        self.assertAlmostEqual(starts[0], 23.0, places=6)
+        self.assertAlmostEqual(ends[0], 263.0, places=6)
 
 
 if __name__ == "__main__":
